@@ -621,7 +621,8 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
     RB = RollBackManager()
     
     handled_chapters = 0
-    anti_spider_hits = 0
+    anti_spider_hits = 0      # 本章连续被拦次数
+    anti_spider_total = 0     # 整门课累计被拦次数（用于判断是不是账号级封锁）
     rest_done = 0
 
     def maybe_rest():
@@ -653,19 +654,37 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
                 chapter_delay_min=chapter_delay_min, chapter_delay_max=chapter_delay_max,
             )
         except AntiSpiderError as exc:
-            # 被风控拦了：不要硬撞，冷却一会儿再来；连着拦三次就停下并让用户手动过验证码
+            # 风控要分两种：**某一章**抽不出数据，还是**整个账号**被拦。
+            # 之前的逻辑是"连着撞 3 次就放弃整门课"，实测代价太大：
+            # 2026-11 的 6 轮云端运行，每轮都在同一章（21.1 阅读）被抽空页面，
+            # 冷却 5+16+30=51 分钟后放弃整门课，后面的课一节没跑，6 轮 372 分钟零成果。
+            # 现在的策略：本章救不回来就跳过它，继续下一章；整门课撞太多次才真停。
             anti_spider_hits += 1
-            if anti_spider_hits > 3:
+            anti_spider_total += 1
+
+            if anti_spider_hits > 2:
+                # 这一章连撞 3 次（已等 5+15=20 分钟），基本可以确定是这章的问题，跳过
                 logger.error(
-                    "连续 %d 次被超星风控拦截（要求图形验证码），本次停止处理课程: %s\n"
-                    "  处理办法：用浏览器登录学习通，随便打开一节课，把弹出的验证码输进去，"
-                    "然后再跑一次即可（账号没坏，只是需要人工解锁）。" % (anti_spider_hits, course["title"])
+                    "本章连续 %d 次被风控拦截，跳过该章继续下一章：%s"
+                    % (anti_spider_hits, str(point.get("title", ""))[:26])
                 )
-                return
-            # 5 / 15 / 30 分钟阶梯 + 抖动；风控按时间窗口算，等太短等于没等
-            wait_min = {1: 5, 2: 15}.get(anti_spider_hits, 30) + random.uniform(0, 2)
+                anti_spider_hits = 0
+                if not was_finished:
+                    handled_chapters += 1
+                if anti_spider_total >= 6:
+                    logger.error(
+                        "整门课累计 %d 次风控拦截，停止处理课程: %s\n"
+                        "  多半是账号需要人工解锁：浏览器登录学习通，随便打开一节课，"
+                        "把弹出的验证码输进去，再跑一次即可。" % (anti_spider_total, course["title"])
+                    )
+                    return
+                __point_index += 1
+                continue
+
+            # 5 / 15 分钟阶梯 + 抖动；风控按时间窗口算，等太短等于没等
+            wait_min = {1: 5}.get(anti_spider_hits, 15) + random.uniform(0, 2)
             logger.warning(
-                "被超星风控拦截（%s），冷却 %d 分钟后重试本章（第 %d/3 次）：%s"
+                "被超星风控拦截（%s），冷却 %.0f 分钟后重试本章（第 %d/2 次）：%s"
                 % (str(exc)[:60], wait_min, anti_spider_hits, point.get("title", "")[:20])
             )
             time.sleep(wait_min * 60)
