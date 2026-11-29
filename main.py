@@ -830,10 +830,16 @@ def main():
         notification = notification.get_notification_from_config()
         notification.init_notification()
         
-        # 检查当前登录状态
-        _login_state = chaoxing.login()
+        # 检查当前登录状态：有活着的 cookie 就跳过密码登录。
+        # 云端每一轮都是全新机房 IP，密码登录在超星看来就是"异地新设备"，
+        # 这是风控的主因；复用 cookie 等于把登录这一步整个省掉。
+        _login_state = chaoxing.ensure_login()
         if not _login_state["status"]:
             raise LoginError(_login_state["msg"])
+        if getattr(chaoxing, "login_mode", None) == "cookie":
+            logger.info("本轮登录方式: 复用 cookie（未触发密码登录）")
+        else:
+            logger.info("本轮登录方式: 密码登录（建议在本机导出 cookie 传上云端，可少撞风控）")
         
         # 获取所有的课程列表
         all_course = chaoxing.get_course_list()

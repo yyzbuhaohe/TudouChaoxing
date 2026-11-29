@@ -136,7 +136,7 @@ python env_setup.py --download-python           # 只下载并安装 Python 3.12
 
 ## 图形配置工具（不想碰 ini 的用这个）
 
-双击根目录的 **`一键配置.bat`**，会弹出一个窗口，六个标签页把你的东西全填完：
+双击根目录的 **`一键配置.bat`**，会弹出一个窗口，七个标签页把你的东西全填完：
 
 ![配置工具](docs/images/gui_config.png)
 
@@ -148,6 +148,7 @@ python env_setup.py --download-python           # 只下载并安装 Python 3.12
 | ④ 云端定时 | 每天几点开始（北京时间）、单次最多跑多少分钟、一键开关定时 |
 | ⑤ 环境 | 检查 Python / pip / 11 个依赖，一键安装依赖（走国内镜像），没有 Python 直接下载安装，也能建桌面图标 |
 | ⑥ 云端部署 | 填 GitHub 用户名 / 仓库 / Token，一键把 Secrets 和定时推到仓库并触发第一次运行 |
+| ⑦ 登录态 | 本机登录一次 → 把 cookie 传上云端（Secret `CHX_COOKIES`），云端从此不再密码登录，风控概率大幅下降 |
 
 点「保存全部」后它会做两件事：写 `config.ini`（**保留模板里的注释**），以及改 `.github/workflows/main.yml` 里的 `cron` 和 `timeout-minutes`。
 
@@ -531,10 +532,37 @@ python main.py -c config.ini --max-chapters 1  # 每门课只跑一章，试水
 | 换课停顿 | 20~60 秒随机 | `main.py: COURSE_SWITCH_DELAY` | 连着刷三门课一眼就是机器 |
 | 视频上报节奏 | 每次 30~90 秒随机 | `api/base.py: get_random_seconds` | 跟真人看视频的节奏对齐 |
 | 三种风控都认 | 硬拦(202/验证码页)、软拦(200 但卡片为 0)、上报 403 | `_looks_blocked` + `AntiSpiderError` | 软拦最坑：看着像"这章没任务"，其实卡被抽走了 |
-| 撞上之后 | 冷却 5 → 15 → 30 分钟，三轮都撞就停 | `main.py: process_course` | 硬撞只会让阈值更低；一章跑顺了计数自动清零 |
+| 撞上之后 | 冷却 5 → 15 分钟后跳过这一章 | `main.py: process_course` | 硬撞只会让阈值更低；单章被抽数据不等于整门课报废，跳过继续跑下一章 |
 | 分两轮刷 | 视频轮 + 测验轮，相隔 6 小时 | `video_only` / `solve_only` + 两条 cron | 同一时间段的动作类型单一，最像人 |
 
 **另外一件事比所有参数都重要**：程序在跑的时候，别在同一账号上同时开着浏览器 / 手机 App 的学习通。两个会话同时在活动，风控分数是叠的。
+
+### 治本的一条：别让它异地登录
+
+上面的间隔、冷却都是治标。真正把账号送进风控的，是**登录动作本身**：
+
+云端每跑一轮 GitHub Actions，都是一个全新的机房 IP，然后拿账号密码登录一次。在超星看来这就是「陌生设备 + 异地登录 + 立刻开始刷课」，风控几乎全从这个点触发（实测 6 轮、每轮 62 分钟、0 个视频刷完，日志里全是 `缺 mArg` 空壳页）。
+
+解决办法：**本机登录一次，把登录态搬到云端复用，云端从此不做密码登录。**
+
+| 步骤 | 本机（配置工具 ⑦ 页） | 命令行 |
+| --- | --- | --- |
+| 1. 本机登录一次 | 「① 本机登录一次」 | `python cookie_sync.py --login` |
+| 2. 验证还活着 | 「检查还活着吗」 | `python cookie_sync.py --check` |
+| 3. 传到云端 | 「② 传到云端」 | `python cookie_sync.py --push` |
+| 一把梭 | 「一键：登录 + 传云端」 | `python cookie_sync.py --login --push` |
+
+传上去的是仓库 Secret `CHX_COOKIES`（base64 的 cookie，**不含密码**）。云端启动时程序先探测再决定怎么登录：
+
+| 探测结果 | 程序怎么做 | 日志里能看到 |
+| --- | --- | --- |
+| cookie 有效 | 直接复用，**不调登录接口** | `本地 cookie 仍然有效，跳过密码登录` |
+| cookie 被风控拦 | 保留 cookie，不重新登录（重登只会多一条异地记录） | `cookie 探测命中风控页` |
+| cookie 已失效 / 没有 | 退回密码登录（老行为） | `本地 cookie 已失效，改走密码登录` |
+
+cookie 一般能撑几周。它失效的信号：日志里又出现「本轮登录方式: 密码登录」，或者又开始大面积缺 mArg —— 那时候回 ⑦ 页再点一次就行。
+
+cookie 不一定要用本机登录换：浏览器装 Cookie-Editor / EditThisCookie，在 chaoxing.com 导出 cookies.txt，然后 `python cookie_sync.py --import 文件.txt`；云端那个 exe 里「⑤ 登录态 → 导入登录态 cookie」也支持直接粘贴或选文件。
 
 被拦了怎么办：用浏览器登录学习通，随便打开一节课，把弹出的图形验证码输进去，然后隔十几分钟再跑。账号没坏，只是需要人工解锁一次。
 
@@ -592,6 +620,18 @@ curl -s -H "Authorization: Bearer $CHX_LLM_KEY" https://api.deepseek.com/v1/mode
 
 日志 `chaoxing.log` 固定在仓库根目录（10MB 轮转），已经在 `.gitignore` 里；缓存是 `cache.json`，`cache_enabled = false` 可以关掉，删掉文件就等于清空。
 
+### 12. 云端日志里一直「缺 mArg」，一章都刷不动
+
+这是软风控：超星把这个会话的任务点数据抽空了，页面还在、内容没了。别急着改间隔，先看日志里有没有这一行：
+
+```text
+本轮登录方式: 密码登录
+```
+
+有它说明这一轮是**新机房 IP + 密码登录**，风控基本都从这儿来。按「治本的一条：别让它异地登录」那节做一次 cookie 搬运，日志里出现 `复用 cookie（未触发密码登录）` 就好了。
+
+如果已经是复用 cookie 还是缺 mArg，那就是 IP 段被盯上了：换一轮时间再跑，或者按上面那节最后说的，改用浏览器导出的 cookie 重来一份。
+
 ---
 
 ## 目录结构
@@ -610,6 +650,9 @@ TudouChaoxing/
 ├── requirements-dev.txt     # 测试依赖
 ├── pytest.ini               # pytest 配置
 ├── 一键配置.bat             # 打开配置工具（没 Python 会自动装）
+├── cookie_sync.py           # 本机登录一次 → 把登录态传到云端 Secret（治本防异地登录风控）
+├── env_setup.py             # 环境检测 / 国内镜像装依赖 / 下载 Python
+├── cloud_deploy.py          # GitHub Device Flow 登录 + Secrets / workflow 推送
 ├── 安装环境.bat             # 只装依赖
 ├── 安装Python.bat           # 只装 Python（国内镜像）
 ├── api/
@@ -621,7 +664,7 @@ TudouChaoxing/
 │   ├── solver.py            # 投票解题器：选项解析、多轮采样、置信度、聚类
 │   ├── cipher.py            # 登录参数 AES 加密
 │   ├── config.py            # 常量（请求头、AES key、阈值）
-│   ├── cookies.py           # cookies 读写
+│   ├── cookies.py           # cookies 读写（JSON 主格式，兼容老 pickle）
 │   ├── cxsecret_font.py     # 字形哈希与解密
 │   ├── font_decoder.py      # 加密字体提取与解码
 │   ├── notification.py      # ServerChan / Qmsg / Bark 推送

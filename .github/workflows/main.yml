@@ -9,6 +9,9 @@ name: 土豆刷学习通 · 云端刷课
 #        建议  CHX_LLM_KEY        大模型 key（不填会退化成随机作答）
 #        选填  CHX_LLM_ENDPOINT   默认 https://api.deepseek.com/v1
 #        选填  CHX_LLM_MODEL      默认 deepseek-chat
+#        强烈建议  CHX_COOKIES    本机导出的登录态（base64）。有它云端就不再走密码登录，
+#                                超星"异地新设备登录"这条风控基本不会触发。
+#                                生成：本机运行 python cookie_sync.py --export
 #        选填  CHX_COURSE         默认课程 ID（手动触发时课程列表留空才用它）
 #        选填  CHX_DELAY_MIN      每章之间随机停顿的最小秒数（默认 3，测验轮建议 20）
 #        选填  CHX_DELAY_MAX      每章之间随机停顿的最大秒数（默认 9，测验轮建议 60）
@@ -149,6 +152,8 @@ jobs:
           CHX_REST_EVERY: ${{ secrets.CHX_REST_EVERY }}
           CHX_REST_MIN: ${{ secrets.CHX_REST_MIN }}
           CHX_REST_MAX: ${{ secrets.CHX_REST_MAX }}
+          # 登录态 cookie（base64）：有它就跳过密码登录，风控概率大幅下降
+          CHX_COOKIES: ${{ secrets.CHX_COOKIES }}
         run: |
           python .github/workflows/make_config.py
 
@@ -182,6 +187,7 @@ jobs:
           CHX_LLM_KEY: ${{ secrets.CHX_LLM_KEY }}
           CHX_LLM_ENDPOINT: ${{ secrets.CHX_LLM_ENDPOINT }}
           CHX_LLM_MODEL: ${{ secrets.CHX_LLM_MODEL }}
+          CHX_COOKIES: ${{ secrets.CHX_COOKIES }}
         run: |
           # inputs 优先：手动填了课程就用它，否则退到 secret CHX_COURSE
           if [ -n "${INPUT_COURSE_LIST}" ]; then
@@ -205,6 +211,11 @@ jobs:
           else
             KEY_STATE="未配置（会退化成随机作答，正确率不保证）"
           fi
+          if [ -n "${CHX_COOKIES}" ]; then
+            COOKIE_STATE="已配置（本轮复用登录态，不触发密码登录）"
+          else
+            COOKIE_STATE="未配置（本轮会密码登录，容易撞异地登录风控）"
+          fi
           {
             echo "## 本次配置摘要"
             echo ""
@@ -218,6 +229,7 @@ jobs:
             echo "| 答完是否提交 | ${SUBMIT} |"
             echo "| 大模型 | ${MODEL} @ ${ENDPOINT} |"
             echo "| 大模型 key | ${KEY_STATE} |"
+            echo "| 登录态 cookie | ${COOKIE_STATE} |"
             echo "| 触发方式 | ${GITHUB_EVENT_NAME} |"
             echo ""
             echo "> 摘要只写配置项，密码和 key 一律不打印。"

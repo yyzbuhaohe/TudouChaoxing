@@ -13,7 +13,7 @@ from requests.adapters import HTTPAdapter
 from api.answer import *
 from api.cipher import AESCipher
 from api.config import GlobalConst as gc
-from api.cookies import save_cookies, use_cookies
+from api.cookies import has_cookie, save_cookies, use_cookies
 from api.decode import (
     decode_course_list,
     decode_course_point,
@@ -205,6 +205,9 @@ class Chaoxing:
         self.tiku = tiku
         self.kwargs = kwargs
         self.rollback_times = 0
+        # "cookie" 表示复用了已有登录态，"password" 表示真的走了一次密码登录。
+        # 日志和摘要靠它判断本轮有没有触发异地登录。
+        self.login_mode = None
 
     def login(self):
         _session = requests.session()
@@ -222,13 +225,105 @@ class Chaoxing:
             "independentId": 0,
         }
         logger.trace("正在尝试登录...")
-        resp = _session.post(_url, headers=gc.HEADERS, data=_data)
-        if resp and resp.json()["status"] == True:
+        try:
+            resp = _session.post(_url, headers=gc.HEADERS, data=_data)
+        except Exception as exc:  # noqa: BLE001 - 网络层失败要说人话，不要抛栈
+            logger.error(f"登录请求发不出去: {exc}")
+            return {"status": False, "msg": f"登录请求失败: {exc}"}
+        # 被风控时这里回的是 HTML 验证码页，不是 JSON。以前直接 resp.json() 会抛
+        # JSONDecodeError，把"被拦"伪装成"程序崩了"，排查方向全错。
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if not body:
+            if self._looks_blocked(resp):
+                logger.error("登录就被风控拦了（返回验证码页）。换 IP 或用 cookie 复用登录态能绕开。")
+                return {"status": False, "msg": "登录被风控拦截（需要图形验证码）"}
+            logger.error(f"登录返回了非预期内容（HTTP {getattr(resp, 'status_code', '?')}）")
+            return {"status": False, "msg": "登录返回异常，检查网络或账号状态"}
+        if body.get("status") is True:
             save_cookies(_session)
             logger.info("登录成功...")
             return {"status": True, "msg": "登录成功"}
+        return {"status": False, "msg": str(body.get("msg2") or body.get("msg") or "账号或密码不对")}
+
+    # ---------------- 登录态：cookie 优先 ----------------
+    #
+    # 超星对「同一账号从陌生 IP 用密码登录」非常敏感。GitHub Actions 每轮都是
+    # 全新机房 IP + 一次密码登录，服务端看到的就是异地新设备登录 —— 这才是
+    # 9010 / 缺 mArg 空壳页的主要来源。减速和冷却只是治标，跳过登录动作才是治本。
+
+    COOKIE_ALIVE = "alive"
+    COOKIE_DEAD = "dead"
+    COOKIE_BLOCKED = "blocked"
+    COOKIE_NONE = "none"
+    COOKIE_UNKNOWN = "unknown"
+
+    # 最轻的一个"要登录才能看"的页面。用它探测登录态，不产生学习行为，
+    # 也不落任何业务痕迹。
+    LOGIN_PROBE_URL = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"
+
+    def check_cookie(self) -> str:
+        """只用本地 cookie 打个轻量请求，判断这份登录态还活着没有。
+
+        返回 alive / dead / blocked / none / unknown 五选一。
+        关键点：**blocked 不能当成 dead**。被风控拦是 IP 和节奏的问题，
+        这时候再用密码登录一次，只会在服务端多留一条"异地登录"记录，越搞越糟。
+        """
+        if not has_cookie():
+            return self.COOKIE_NONE
+        _session = init_session()
+        if not _session.cookies:
+            return self.COOKIE_NONE
+        try:
+            _resp = _session.get(self.LOGIN_PROBE_URL)
+        except Exception as exc:  # noqa: BLE001 - 网络抖动不算 cookie 失效
+            logger.warning(f"登录态探测请求没发出去: {exc}")
+            return self.COOKIE_UNKNOWN
+        if self._looks_blocked(_resp):
+            return self.COOKIE_BLOCKED
+        url = (getattr(_resp, "url", "") or "").lower()
+        if "passport" in url or "/login" in url:
+            return self.COOKIE_DEAD
+        text = getattr(_resp, "text", "") or ""
+        for marker in ("请输入验证码", "请先登录", "用户登录", "登录超时", "请重新登录"):
+            if marker in text:
+                return self.COOKIE_DEAD
+        if "我的课程" in text or "courselistdata" in text or "mooc2-ans" in url:
+            return self.COOKIE_ALIVE
+        # 页面既不像登录页也不像课程页：可能是改版。别拿它判定失效，
+        # 交给后面真实的业务请求去发现（那一步有重试和风控退避）。
+        return self.COOKIE_UNKNOWN
+
+    def ensure_login(self):
+        """能复用 cookie 就不走密码登录；返回值和 login() 一致。
+
+        调用方只需要把 login() 换成它。
+        """
+        state = self.check_cookie()
+        if state == self.COOKIE_ALIVE:
+            logger.info("本地 cookie 仍然有效，跳过密码登录（不产生登录动作，也就没有异地登录可拦）")
+            self.login_mode = "cookie"
+            return {"status": True, "msg": "复用已有 cookie"}
+        if state == self.COOKIE_UNKNOWN:
+            logger.info("cookie 探测结果不明（可能改版或网络抖动），先按有效处理，跳过密码登录")
+            self.login_mode = "cookie"
+            return {"status": True, "msg": "复用已有 cookie（未验证）"}
+        if state == self.COOKIE_BLOCKED:
+            logger.warning(
+                "cookie 探测命中风控页（202 / 图形验证码）。此刻改用密码登录同样过不去，"
+                "反而会多留一条异地登录记录，因此保留 cookie 继续跑，由风控退避负责等待"
+            )
+            self.login_mode = "cookie"
+            return {"status": True, "msg": "cookie 存在但当前被风控，按退避处理"}
+        if state == self.COOKIE_DEAD:
+            logger.warning("本地 cookie 已失效，改走密码登录")
         else:
-            return {"status": False, "msg": str(resp.json()["msg2"])}
+            logger.info("本地没有 cookie，走密码登录")
+        _state = self.login()
+        self.login_mode = "password"
+        return _state
 
     def get_fid(self):
         _session = init_session()
@@ -392,7 +487,13 @@ class Chaoxing:
         比直接跳过任务点有效得多。
         """
         try:
+            # cookie 还活着就别再登录一次：403 多半只是节流，重新登录反而多一条异地记录
+            state = self.check_cookie()
+            if state in (self.COOKIE_ALIVE, self.COOKIE_UNKNOWN):
+                logger.info("cookie 仍然有效，只换新会话，不重新登录")
+                return True
             state = self.login()
+            self.login_mode = "password"
             if isinstance(state, dict):
                 return bool(state.get("status"))
             return bool(state)

@@ -10,6 +10,7 @@
     Secrets 侧：CHX_USER / CHX_PASS / CHX_LLM_KEY / CHX_LLM_ENDPOINT
                 / CHX_LLM_MODEL / CHX_COURSE / CHX_SPEED
                 / CHX_DELAY_MIN / CHX_DELAY_MAX（章节间隔秒数，可选，默认 3 / 9）
+                / CHX_COOKIES（base64 的登录态，可选；有它就不走密码登录，风控概率大幅下降）
     inputs 侧 ：INPUT_COURSE_LIST / INPUT_MAX_CHAPTERS / INPUT_SOLVE_ONLY
                 / INPUT_SCAN_JOBS / INPUT_SUBMIT
 
@@ -25,6 +26,12 @@
 import os
 import sys
 from pathlib import Path
+
+# Actions 里 cwd 是仓库根目录，但 sys.path[0] 是 .github/workflows，
+# 想 import 仓库里的 api 包得手动把根目录塞进来。
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 DEFAULT_CONFIG_PATH = "config.ini"
 DEFAULT_ENDPOINT = "https://api.deepseek.com/v1"
@@ -91,6 +98,33 @@ def to_int(raw: str, default: int) -> int:
         return default
 
 
+def install_cookies(raw: str) -> dict:
+    """把 Secret CHX_COOKIES 解码落成 cookies.txt，返回解析出的字典。
+
+    有它就等于"云端复用了本机那份登录态"，程序启动时不会再走密码登录 ——
+    这是目前唯一能稳定绕开「异地登录」风控的办法。
+    解析不出来只警告不退出：宁可退化成密码登录跑一轮，也别整个挂掉。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    try:
+        from api.cookies import write_cookie_text
+    except Exception as exc:  # noqa: BLE001 - 仓库不完整时才可能走到
+        print(f"[警告] 没能加载 api.cookies（{exc}），CHX_COOKIES 这次不生效")
+        return {}
+    jar = write_cookie_text(text)
+    if not jar:
+        print(
+            "[警告] CHX_COOKIES 解析不出来（既不是 base64、也不是 JSON / cookies.txt /"
+            " k=v 形态）。本轮退回密码登录。"
+            f"重新生成用：python cookie_sync.py --export"
+        )
+        return {}
+    print(f"cookies.txt 已写入：{len(jar)} 个字段（{', '.join(sorted(jar)[:6])}…），本轮复用登录态")
+    return jar
+
+
 def ini_value(raw: str) -> str:
     """写进 ini 的值做最小保护。
 
@@ -146,6 +180,9 @@ def build_config() -> tuple[str, dict]:
             "按 8 章 / 120~300 秒处理"
         )
         rest_every, rest_min, rest_max = 8, 120.0, 300.0
+
+    # 登录态 cookie（可选，但强烈建议）：有它就跳过密码登录
+    cookie_jar = install_cookies(pick("CHX_COOKIES"))
 
     llm_key = pick("CHX_LLM_KEY")
     llm_endpoint = pick("CHX_LLM_ENDPOINT", default=DEFAULT_ENDPOINT)
@@ -225,6 +262,8 @@ def build_config() -> tuple[str, dict]:
         "答完提交": submit,
         "大模型": f"{llm_model} @ {llm_endpoint}",
         "大模型 key": "已配置" if llm_key else "未配置（会退化成随机作答）",
+        "登录方式": (f"复用 cookie（{len(cookie_jar)} 个字段，不触发密码登录）"
+                     if cookie_jar else "密码登录（易被判定异地登录）"),
         "倍速": speed,
     }
     return "\n".join(lines), summary

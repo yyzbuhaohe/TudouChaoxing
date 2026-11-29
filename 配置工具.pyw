@@ -33,6 +33,11 @@ try:
     import cloud_deploy
 except Exception:  # noqa: BLE001
     cloud_deploy = None
+# 登录态搬运（本机登录一次 → 把 cookie 传上云端，云端就不再走密码登录）
+try:
+    import cookie_sync
+except Exception:  # noqa: BLE001
+    cookie_sync = None
 
 # 记住上次填的 GitHub 用户名/仓库/Token（本机明文，已在 .gitignore）
 CLOUD_PROFILE = os.path.join(ROOT, ".cloud.json")
@@ -437,6 +442,43 @@ class App:
         tab6.columnconfigure(0, weight=1)
         tab6.rowconfigure(7, weight=1, minsize=90)
 
+        # ---------- 登录态（治本：别让云端异地登录） ----------
+        tab7 = ttk.Frame(nb)
+        nb.add(tab7, text="⑦ 登录态")
+        ttk.Label(tab7, text="云端每跑一轮都是从新的机房 IP 用密码登录，超星把这当成「异地新设备」，"
+                             "风控几乎都从这儿来。",
+                  style="Hint.TLabel", wraplength=820, justify="left").grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(12, 2))
+        ttk.Label(tab7, text="这里做一次：本机登录 → 把登录态传上云端。之后云端直接复用，不再登录。",
+                  style="Hint.TLabel", wraplength=820, justify="left").grid(
+            row=1, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 6))
+
+        self.lbl_cookie = ttk.Label(tab7, text="正在读取本机登录态…", style="Hint.TLabel",
+                                    wraplength=820, justify="left")
+        self.lbl_cookie.grid(row=2, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
+
+        rowk = ttk.Frame(tab7)
+        rowk.grid(row=3, column=0, columnspan=3, sticky="w", padx=10, pady=(12, 0))
+        ttk.Button(rowk, text="① 本机登录一次", command=self.cookie_login).pack(side="left")
+        ttk.Button(rowk, text="② 传到云端", command=self.cookie_upload).pack(side="left", padx=8)
+        ttk.Button(rowk, text="一键：登录 + 传云端", style="Accent.TButton",
+                   command=self.cookie_oneclick).pack(side="left", padx=(0, 8))
+        ttk.Button(rowk, text="检查还活着吗", command=self.cookie_check).pack(side="left")
+        ttk.Button(rowk, text="只看 base64", command=self.cookie_export).pack(side="left", padx=(8, 0))
+
+        ttk.Label(tab7, text="账号密码取自 ① 账号页，GitHub 信息取自 ⑥ 云端部署页。"
+                             "传上去的是登录态，不含密码；过期了回来再点一次。",
+                  style="Hint.TLabel", wraplength=820, justify="left").grid(
+            row=4, column=0, columnspan=3, sticky="w", padx=10, pady=(10, 0))
+
+        self.txt_cookie_log = tk.Text(tab7, height=7, wrap="word", font=("Consolas", 9),
+                                     bg="#241B12", fg="#F6ECD8", insertbackground="#F6ECD8",
+                                     relief="flat", bd=0, padx=8, pady=6)
+        self.txt_cookie_log.grid(row=5, column=0, columnspan=3, sticky="nsew", padx=10, pady=(10, 10))
+        tab7.columnconfigure(0, weight=1)
+        tab7.rowconfigure(5, weight=1, minsize=90)
+        self._cookie_busy = False
+
         # ---------- 底部按钮 ----------
         bar = ttk.Frame(master)
         bar.pack(side="bottom", fill="x", padx=12, pady=(0, 12))
@@ -451,6 +493,7 @@ class App:
 
         # 开界面就把环境查一遍，缺东西直接摆在脸上，不用用户自己想到去点
         master.after(300, self.env_check)
+        master.after(400, self.cookie_refresh)
 
     # ---------------- 环境页 ----------------
 
@@ -873,6 +916,196 @@ class App:
         url = "https://github.com/%s/%s/actions" % (owner, repo)
         import webbrowser
         webbrowser.open(url)
+
+    # ---------------- 登录态页（治本：云端别再异地登录） ----------------
+
+    def _cookie_say(self, text):
+        try:
+            if self.txt_cookie_log.winfo_exists():
+                self.txt_cookie_log.insert("end", str(text) + "\n")
+                self.txt_cookie_log.see("end")
+        except tk.TclError:
+            pass
+
+    def _cookie_say_async(self, text):
+        """后台线程里往日志框写东西要走主线程，否则 Tk 会炸。"""
+        try:
+            self.master.after(0, lambda t=str(text): self._cookie_say(t))
+        except tk.TclError:
+            pass
+
+    def cookie_refresh(self):
+        """刷新本机登录态摘要（纯读文件，不联网）"""
+        if cookie_sync is None:
+            try:
+                self.lbl_cookie.config(text="仓库里没找到 cookie_sync.py，从 GitHub 重新下一份完整代码。")
+            except tk.TclError:
+                pass
+            return
+        try:
+            info = cookie_sync.cookie_summary()
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_cookie.config(text="读本机登录态失败：%s" % exc)
+            return
+        if not info["count"]:
+            text = "本机还没有登录态。点「① 本机登录一次」生成一份（用 ① 页填的账号密码）。"
+        else:
+            names = ", ".join(info["names"][:6])
+            text = "本机登录态：%d 个字段（%s），保存于 %s" % (
+                info["count"], names, info["mtime"] or "未知")
+        try:
+            self.lbl_cookie.config(text=text)
+        except tk.TclError:
+            pass
+
+    def cookie_login(self, then_upload=False):
+        """本机用账号密码登录一次，把 cookie 存到本机。"""
+        if cookie_sync is None:
+            messagebox.showwarning("缺文件", "仓库里没找到 cookie_sync.py，从 GitHub 重新下一份完整代码。")
+            return
+        if self._cookie_busy:
+            return
+        user = self.var_user.get().strip()
+        pwd = self.var_pass.get().strip()
+        if not user or not pwd:
+            messagebox.showwarning("填错了", "① 账号页的手机号和密码要先填上。")
+            return
+        self._cookie_busy = True
+        self.txt_cookie_log.delete("1.0", "end")
+        self._cookie_say("正在本机登录一次学习通…（会产生一条登录记录，之后云端就不用再登录了）")
+        self.status.config(text="正在本机登录学习通…", style="Hint.TLabel", foreground=ACCENT)
+
+        def worker():
+            try:
+                ok, msg = cookie_sync.local_login(user, pwd, log=self._cookie_say_async)
+            except Exception as exc:  # noqa: BLE001
+                ok, msg = False, "出错：%s" % exc
+            self.master.after(0, lambda: self._cookie_login_done(ok, msg, then_upload))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _cookie_login_done(self, ok, msg, then_upload):
+        self._cookie_busy = False
+        self._cookie_say(("✅ " if ok else "❌ ") + msg)
+        self.cookie_refresh()
+        if ok and then_upload:
+            self.cookie_upload()
+            return
+        if ok:
+            self.status.config(text="本机登录成功，接着点「② 传到云端」",
+                               style="Hint.TLabel", foreground="#1a7f37")
+            self._cookie_say("")
+            self._cookie_say("下一步：点「② 传到云端」，把这个登录态写进 GitHub Secret CHX_COOKIES。")
+            self._cookie_say("（想手动贴也行：点「只看 base64」复制，去仓库 Settings → Secrets 里新建。）")
+        else:
+            self.status.config(text="本机登录失败，看下面日志", style="Hint.TLabel", foreground="#b5462f")
+
+    def cookie_check(self):
+        """发一个轻量请求验证登录态还有效不。"""
+        if cookie_sync is None:
+            return
+        self._cookie_say("正在探测登录态…")
+        self.status.config(text="正在探测登录态…", style="Hint.TLabel", foreground=SUB)
+
+        def worker():
+            try:
+                state = cookie_sync.check_cookie()
+            except Exception as exc:  # noqa: BLE001
+                state = "探测出错：%s" % exc
+            self.master.after(0, lambda: self._cookie_check_done(state))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _cookie_check_done(self, state):
+        self._cookie_say("探测结果：" + state)
+        color = "#1a7f37" if state.startswith("alive") else "#b5462f"
+        self.status.config(text="登录态探测：" + state.split("（")[0], style="Hint.TLabel", foreground=color)
+
+    def cookie_upload(self):
+        """把本机登录态写进 GitHub Secret CHX_COOKIES。"""
+        if cookie_sync is None:
+            return
+        owner = self.var_gh_user.get().strip()
+        repo = self.var_gh_repo.get().strip()
+        token = self.var_gh_token.get().strip()
+        if not (owner and repo and token):
+            if messagebox.askyesno("还没连 GitHub", "要传云端得先连 GitHub。现在登录一次？"):
+                self.cloud_login(on_success=self.cookie_upload)
+            return
+        self._cookie_say("正在把登录态写进 GitHub Secret…")
+
+        def worker():
+            try:
+                ok, msg = cookie_sync.push_to_cloud(owner, repo, token, log=self._cookie_say_async)
+            except Exception as exc:  # noqa: BLE001
+                ok, msg = False, "出错：%s" % exc
+            self.master.after(0, lambda: self._cookie_upload_done(ok, msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _cookie_upload_done(self, ok, msg):
+        self._cookie_say(("✅ " if ok else "❌ ") + msg)
+        if ok:
+            self.status.config(text="登录态已同步到云端，下一轮运行就不会再密码登录",
+                               style="Hint.TLabel", foreground="#1a7f37")
+            messagebox.showinfo(
+                "同步完成",
+                "登录态已经写进仓库 Secret CHX_COOKIES。\n\n"
+                "下一轮云端运行会直接复用，日志里会出现「复用 cookie（未触发密码登录）」。\n"
+                "cookie 一般能撑几周；哪天又出现大量「缺 mArg」，回来再点一次这个按钮。")
+        else:
+            self.status.config(text="同步失败，看下面日志", style="Hint.TLabel", foreground="#b5462f")
+
+    def cookie_oneclick(self):
+        """一键：本机登录 → 传云端。已经传过也能再点（刷新登录态）。"""
+        if cookie_sync is None:
+            messagebox.showwarning("缺文件", "仓库里没找到 cookie_sync.py，从 GitHub 重新下一份完整代码。")
+            return
+        if not (self.var_gh_user.get().strip() and self.var_gh_repo.get().strip()
+                and self.var_gh_token.get().strip()):
+            if messagebox.askyesno("还没连 GitHub",
+                                   "要传云端得先连 GitHub。现在登录一次？登录完自动继续。\n\n"
+                                   "（只在本机登录学习通也可以，点「否」，然后点「① 本机登录一次」。）"):
+                self.cloud_login(on_success=self.cookie_oneclick)
+            return
+        self.cookie_login(then_upload=True)
+
+    def cookie_export(self):
+        """把登录态编成 base64 显示出来，方便手动贴进 Secret。"""
+        if cookie_sync is None:
+            return
+        blob = cookie_sync.export_blob()
+        if not blob:
+            messagebox.showwarning("没有登录态", "本机还没有 cookie。先点「① 本机登录一次」。")
+            return
+        win = tk.Toplevel(self.master)
+        win.title("登录态 base64（贴进 Secret CHX_COOKIES）")
+        win.geometry("720x300")
+        win.configure(bg=PAPER)
+        try:
+            win.iconbitmap(ICON)
+            win.transient(self.master)
+        except tk.TclError:
+            pass
+        ttk.Label(win, text="复制下面整段 → 仓库 Settings → Secrets → New repository secret → 名字填 CHX_COOKIES",
+                  style="Hint.TLabel", wraplength=680, justify="left").pack(anchor="w", padx=14, pady=(12, 6))
+        box = tk.Text(win, height=8, wrap="char", font=("Consolas", 8),
+                      bg=CARD, fg=INK, relief="flat", bd=0, padx=8, pady=6)
+        box.pack(fill="both", expand=True, padx=14)
+        box.insert("1.0", blob)
+
+        def copy_all():
+            try:
+                win.clipboard_clear()
+                win.clipboard_append(blob)
+                messagebox.showinfo("复制好了", "已经在剪贴板里，去 GitHub 粘贴。")
+            except tk.TclError:
+                pass
+
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=14, pady=(8, 12))
+        ttk.Button(row, text="复制全部", style="Accent.TButton", command=copy_all).pack(side="left")
+        ttk.Button(row, text="关掉", command=win.destroy).pack(side="right")
 
     def add_row(self, parent, row, label, var, hint="", readonly=False, show=None):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=10, pady=(10, 0))

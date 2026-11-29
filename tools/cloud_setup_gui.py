@@ -41,6 +41,12 @@ if ROOT not in sys.path:
 
 import cloud_deploy  # noqa: E402
 
+# 登录态解析只用标准库（base64/json），打包进 exe 不增加体积
+try:
+    from api.cookies import blob_from_dict, parse_cookie_text
+except Exception:  # noqa: BLE001
+    blob_from_dict = parse_cookie_text = None
+
 PROFILE = os.path.join(ROOT, "cloud_setup.json")
 WORKFLOW_RESC = res_path("main.yml")
 
@@ -101,6 +107,8 @@ class App:
         self._style(master)
         self._login_stop = False
         self._busy = False
+        # 登录态 base64：导入了就随部署一起写进 Secret CHX_COOKIES
+        self._cookie_blob = ""
 
         prof = load_profile()
 
@@ -122,6 +130,7 @@ class App:
         self.var_enable = tk.BooleanVar(value=bool(prof.get("schedule_on", True)))
         self.var_hour = tk.StringVar(value=prof.get("hour", "01"))
         self.var_minute = tk.StringVar(value=prof.get("minute", "00"))
+        self.var_cookie_state = tk.StringVar(value="未导入（云端会走密码登录）")
 
         body = tk.Frame(master, bg=PAPER)
         body.pack(fill="x", padx=18, pady=(6, 0))   # 不给 expand，否则它会把日志区挤没
@@ -156,6 +165,17 @@ class App:
         tk.Label(row2, text="分", bg=PAPER, fg=INK, font=FONT).pack(side="left")
         tk.Label(body, text="这个时间跑视频轮；测验轮自动排在 6 小时后，不用单独设",
                  bg=PAPER, fg="#8A7A64", font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(2, 0))
+
+        self._section(body, "⑤ 登录态（可选，但强烈建议）")
+        rowc = tk.Frame(body, bg=PAPER)
+        rowc.pack(fill="x", pady=2)
+        ttk.Button(rowc, text="导入登录态 cookie", command=self.import_cookie).pack(side="left")
+        tk.Label(rowc, textvariable=self.var_cookie_state, bg=PAPER, fg="#8A7A64",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=10)
+        tk.Label(body, text="云端每轮都是新 IP + 密码登录，超星当它是异地新设备 —— 风控主要从这来。"
+                            "导入一份本机登录态，云端就直接复用，不再登录。",
+                 bg=PAPER, fg="#8A7A64", font=("Microsoft YaHei UI", 9),
+                 wraplength=620, justify="left").pack(anchor="w", pady=(2, 0))
 
         btns = tk.Frame(master, bg=PAPER)
         btns.pack(fill="x", padx=18, pady=(10, 4))
@@ -367,6 +387,8 @@ class App:
             "CHX_COURSE": self.var_course.get().strip(),
             "CHX_LLM_KEY": self.var_key.get().strip(),
         }
+        if self._cookie_blob:
+            secrets["CHX_COOKIES"] = self._cookie_blob
         wf = read_workflow()
         if wf and self.var_enable.get():
             try:
@@ -387,6 +409,79 @@ class App:
             except Exception as exc:  # noqa: BLE001
                 self.master.after(0, lambda e=str(exc): self.say("[失败] " + e))
         threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 登录态 ----------------
+
+    def import_cookie(self):
+        """粘贴 / 导入一份登录态，解析成 base64 等着一并推到 Secret。
+
+        接受三种写法：base64、JSON、浏览器插件导出的 cookies.txt，
+        以及 F12 里复制的那串 a=1; b=2。
+        """
+        if parse_cookie_text is None:
+            messagebox.showwarning("缺模块", "这个 exe 少了 api/cookies.py，去 GitHub 下最新的 TudouCloudSetup.exe。")
+            return
+        win = tk.Toplevel(self.master)
+        win.title("导入登录态 cookie")
+        win.geometry("640x420")
+        win.configure(bg=PAPER)
+        try:
+            ico = res_path("mascot.ico")
+            if os.path.exists(ico):
+                win.iconbitmap(ico)
+            win.transient(self.master)
+            win.grab_set()
+        except Exception:  # noqa: BLE001
+            pass
+
+        tk.Label(win, text="把 cookie 贴进来（三种写法都认）：", bg=PAPER, fg=INK,
+                 font=FONT_B).pack(anchor="w", padx=16, pady=(14, 2))
+        tk.Label(win, wraplength=590, justify="left", bg=PAPER, fg="#8A7A64",
+                 font=("Microsoft YaHei UI", 9),
+                 text="① 浏览器装个 Cookie-Editor / EditThisCookie，在 chaoxing.com 导出（Netscape 格式）\n"
+                      "② 或者 F12 → Network → 任一请求 → Cookie 头，整串复制（a=1; b=2; …）\n"
+                      "③ 或者用主工具「⑦ 登录态」里导出的 base64").pack(anchor="w", padx=16)
+        box = tk.Text(win, height=10, wrap="char", font=("Consolas", 8),
+                      bg=CARD, fg=INK, relief="flat", bd=0, padx=8, pady=6)
+        box.pack(fill="both", expand=True, padx=16, pady=8)
+
+        def pick_file():
+            from tkinter import filedialog
+            path = filedialog.askopenfilename(
+                title="选 cookies.txt",
+                filetypes=[("cookie 文件", "*.txt"), ("所有文件", "*.*")])
+            if not path:
+                return
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fp:
+                    text = fp.read()
+            except OSError as exc:
+                messagebox.showwarning("读不到", str(exc))
+                return
+            box.delete("1.0", "end")
+            box.insert("1.0", text)
+
+        def do_import():
+            raw = box.get("1.0", "end")
+            jar = parse_cookie_text(raw)
+            if not jar:
+                messagebox.showwarning("解析不出来", "这段文本里没有可用的 cookie。检查是不是复制全了。")
+                return
+            blob = blob_from_dict(jar)
+            if not blob:
+                messagebox.showwarning("解析不出来", "cookie 解析到了，但编码失败，重试一次。")
+                return
+            self._cookie_blob = blob
+            keep = [k for k in ("_uid", "_d", "fid", "uf") if k in jar]
+            self.var_cookie_state.set("已导入 %d 个字段（%s）" % (len(jar), ", ".join(keep) or "无关键字段"))
+            self.say("· 登录态已导入 %d 个字段，部署时一并写进 Secret CHX_COOKIES" % len(jar))
+            win.destroy()
+
+        row = tk.Frame(win, bg=PAPER)
+        row.pack(fill="x", padx=16, pady=(0, 14))
+        ttk.Button(row, text="从文件导入…", command=pick_file).pack(side="left")
+        ttk.Button(row, text="确定导入", style="Accent.TButton", command=do_import).pack(side="left", padx=8)
+        ttk.Button(row, text="取消", command=win.destroy).pack(side="right")
 
     def open_actions(self):
         o, r = self.var_gh_user.get().strip(), self.var_gh_repo.get().strip()
