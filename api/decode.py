@@ -13,16 +13,25 @@ from api.logger import logger
 from api.font_decoder import FontDecoder
 
 
+_LXML_WARNED = False
+
+
 def _soup(html_text: str):
     """统一的 HTML 解析入口。
 
     lxml 在某些 Python 版本上没有现成 wheel，装不上不该让整个程序起不来；
     解析器缺了就退回标准库的 html.parser（慢一点，但能跑）。
+
+    （这里以前写成了 _soup 递归调用自己 —— 每解析一页都先撞一次 RecursionError
+    才退回 html.parser，日志里刷满"lxml 解析器不可用"，等于 lxml 从来没生效过。）
     """
+    global _LXML_WARNED
     try:
-        return _soup(html_text)
+        return BeautifulSoup(html_text, "lxml")
     except Exception:  # bs4.FeatureNotFound / ImportError
-        logger.warning("lxml 解析器不可用，已退回 html.parser（建议重装 lxml）")
+        if not _LXML_WARNED:
+            _LXML_WARNED = True
+            logger.warning("lxml 解析器不可用，已退回 html.parser（建议重装 lxml）")
         return BeautifulSoup(html_text, "html.parser")
 
 

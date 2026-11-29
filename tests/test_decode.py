@@ -197,3 +197,47 @@ def test_图片选项保留为img标签():
         "<li aria-label='A. 见图'><img src='https://example.invalid/a.png'></li>", "lxml"
     ).find("li")
     assert _extract_choices(li) == "A. 见图"
+
+# ---------------------------------------------------------------- HTML 解析入口
+
+
+def test_soup_uses_lxml_directly_without_recursing(monkeypatch):
+    """_soup 曾经写成递归调自己：每页都先撞 RecursionError 才退回 html.parser，
+    lxml 等于从来没生效过，日志还刷满警告。这里直接钉死"只调一次、用 lxml"。"""
+    import api.decode as decode
+
+    calls = []
+
+    class _FakeSoup:
+        def __init__(self, text, parser=None):
+            calls.append(parser)
+            self.text = text
+            self.parser = parser
+
+    monkeypatch.setattr(decode, "BeautifulSoup", _FakeSoup)
+    soup = decode._soup("<p>hi</p>")
+    assert calls == ["lxml"]
+    assert soup.parser == "lxml"
+
+
+def test_soup_falls_back_once_and_warns_only_once(monkeypatch):
+    import api.decode as decode
+
+    decode._LXML_WARNED = False
+    parsers = []
+    warnings = []
+
+    class _FakeSoup:
+        def __init__(self, text, parser=None):
+            parsers.append(parser)
+            if parser == "lxml":
+                raise Exception("FeatureNotFound")
+            self.parser = parser
+
+    monkeypatch.setattr(decode, "BeautifulSoup", _FakeSoup)
+    monkeypatch.setattr(decode.logger, "warning", lambda *a, **k: warnings.append(a))
+
+    for _ in range(3):
+        assert decode._soup("<p>x</p>").parser == "html.parser"
+    assert len(warnings) == 1          # 只在第一次退化时警告一次
+    assert parsers.count("lxml") == 3
