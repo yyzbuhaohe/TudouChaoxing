@@ -492,7 +492,49 @@ class App:
         webbrowser.open("https://github.com/%s/%s/actions" % (o, r))
 
 
+def selftest():
+    """打包后的自检：确认 cookie 解析模块真的进了 exe。
+
+    windowed exe 没有控制台，所以把结论写进同目录的 selftest.txt，
+    顺便用退出码表态度（0 = 好）。
+    """
+    lines = []
+    ok = True
+    if parse_cookie_text is None or blob_from_dict is None:
+        ok = False
+        lines.append("FAIL: api.cookies 没打进 exe（导入失败）")
+    else:
+        sample = {"_uid": "1", "_d": "2", "fid": "2237"}
+        blob = blob_from_dict(sample)
+        back = parse_cookie_text(blob)
+        if back != sample:
+            ok = False
+            lines.append("FAIL: base64 往返不一致 -> %r" % (back,))
+        else:
+            lines.append("OK: cookie 解析 / base64 往返正常（%d 字节）" % len(blob))
+        netscape = ".chaoxing.com\tTRUE\t/\tFALSE\t1\t_uid\t9"
+        if parse_cookie_text(netscape) != {"_uid": "9"}:
+            ok = False
+            lines.append("FAIL: netscape 格式解析失败")
+        else:
+            lines.append("OK: netscape 解析正常")
+    try:
+        import nacl  # noqa: F401
+        lines.append("OK: pynacl 在")
+    except Exception:  # noqa: BLE001
+        ok = False
+        lines.append("FAIL: pynacl 缺失（Secret 传不上去）")
+    try:
+        with open(os.path.join(app_dir(), "cloud_setup_selftest.txt"), "w", encoding="utf-8") as fp:
+            fp.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+    return 0 if ok else 1
+
+
 def main():
+    if "--selftest" in sys.argv:
+        raise SystemExit(selftest())
     root = tk.Tk()
     try:
         root.call("tk", "scaling", 1.25)
