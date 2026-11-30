@@ -457,8 +457,24 @@ def _drop_pending(course: dict, point: dict, job: dict) -> None:
     _save_pending(data)
 
 
-def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=None, video_only=False):
-    """处理单个任务点"""
+def _mark_work(stats):
+    """标记"这一章真的动手做了任务"，供 --max-chapters 计数。
+
+    以前是"没标 has_finished 就算处理过一章"，于是测验轮把名额全花在
+    "打开看了 3 个纯视频章、什么都没做"上，一道题都没轮上。
+    """
+    if isinstance(stats, dict):
+        stats["did_work"] = True
+
+
+def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=None, video_only=False,
+                stats: dict = None):
+    """处理单个任务点
+
+    stats 用来给上层记账：只有真的动手做了任务才置 did_work，
+    否则"打开看了 3 章、什么都没做"也会占掉 --max-chapters 的名额
+    （测验轮就是这么被截断在 3 个纯视频章里的，一道题都没做到）。
+    """
     job_type = job.get("type", "")
     job_id = str(job.get("jobid", ""))
     # 只做测验模式: 视频/文档/阅读跳过, 章节测验与作业照常处理
@@ -471,6 +487,7 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
         return
     # 视频任务
     if job["type"] == "video":
+        _mark_work(stats)
         logger.trace(f"识别到视频任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
         # 超星的接口没有返回当前任务是否为Audio音频任务
         video_result = chaoxing.study_video(
@@ -501,6 +518,7 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
             _drop_pending(course, point, job)
     # 文档任务
     elif job["type"] == "document":
+        _mark_work(stats)
         logger.trace(f"识别到文档任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
         chaoxing.study_document(course, job)
     # 章节测验 / 作业任务
@@ -509,10 +527,12 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
         if job_id.startswith("exam-"):
             logger.info(f"跳过考试任务点(本程序只做章节测验与作业) -> {job_id}")
             return
+        _mark_work(stats)
         logger.trace(f"识别到章节测验/作业任务, 任务章节: {course['title']} 任务ID: {job_id}")
         chaoxing.study_work(course, job, job_info)
     # 阅读任务
     elif job["type"] == "read":
+        _mark_work(stats)
         logger.trace(f"识别到阅读任务, 任务章节: {course['title']}")
         chaoxing.strdy_read(course, job, job_info)
 
@@ -520,7 +540,8 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
 def process_chapter(chaoxing, course, point, RB, notopen_action, speed, auto_skip_notopen=False,
                     solve_only=False, video_only=False,
                     chapter_delay_min=DEFAULT_CHAPTER_DELAY_MIN,
-                    chapter_delay_max=DEFAULT_CHAPTER_DELAY_MAX):
+                    chapter_delay_max=DEFAULT_CHAPTER_DELAY_MAX,
+                    stats: dict = None):
     """处理单个章节"""
     logger.info(f'当前章节: {point["title"]}')
     
@@ -580,6 +601,14 @@ def process_chapter(chaoxing, course, point, RB, notopen_action, speed, auto_ski
     
     # 可能存在章节无任何内容的情况
     if not jobs:
+        _unsupported = job_info.get("unsupported") or []
+        if _unsupported:
+            # 问卷调查 / 直播 / 讨论 这类，程序不做。明说一句，别让人以为是失败
+            kinds = "、".join(sorted({u.get("type") or "未知" for u in _unsupported}))
+            logger.info(
+                f"本章只有程序不处理的类型（{kinds}），跳过 -> {point.get('title', '')[:30]}"
+            )
+            return 1, auto_skip_notopen
         if RB.rollback_times > 0:
             logger.trace(f"回滚中 尝试空页面任务, 任务章节: {course['title']}")
             chaoxing.study_emptypage(course, point)
@@ -587,7 +616,8 @@ def process_chapter(chaoxing, course, point, RB, notopen_action, speed, auto_ski
     
     # 遍历所有任务点
     for job in jobs:
-        process_job(chaoxing, course, job, job_info, speed, solve_only=solve_only, point=point, video_only=video_only)
+        process_job(chaoxing, course, job, job_info, speed, solve_only=solve_only, point=point,
+                    video_only=video_only, stats=stats)
     
     return 1, auto_skip_notopen  # 继续下一章节
 
@@ -647,11 +677,22 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
             break
 
         was_finished = point.get("has_finished", False)
+        chapter_stats = {"did_work": False}
+
+        def _count_work():
+            """只给"真的做了事"的章节记账，打开看一眼不算"""
+            nonlocal handled_chapters
+            if was_finished or not chapter_stats.get("did_work"):
+                return
+            handled_chapters += 1
+            maybe_rest()
+
         try:
             result, auto_skip_notopen = process_chapter(
                 chaoxing, course, point, RB, notopen_action, speed, auto_skip_notopen,
                 solve_only=solve_only, video_only=video_only,
                 chapter_delay_min=chapter_delay_min, chapter_delay_max=chapter_delay_max,
+                stats=chapter_stats,
             )
         except AntiSpiderError as exc:
             # 风控要分两种：**某一章**抽不出数据，还是**整个账号**被拦。
@@ -669,8 +710,7 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
                     % (anti_spider_hits, str(point.get("title", ""))[:26])
                 )
                 anti_spider_hits = 0
-                if not was_finished:
-                    handled_chapters += 1
+                _count_work()
                 if anti_spider_total >= 6:
                     logger.error(
                         "整门课累计 %d 次风控拦截，停止处理课程: %s\n"
@@ -702,18 +742,14 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
                 + str(exc)
             )
             logger.debug(traceback.format_exc())
-            # 只有真正需要处理的章节才计入上限，已完成的章节跳过时不该占名额
-            if not was_finished:
-                handled_chapters += 1
-                maybe_rest()
+            # 只有真正动手做过的章节才计入上限
+            _count_work()
             __point_index += 1
             continue
         # 这一章跑完了，说明风控没在拦，连击计数清零；
         # 以前是整门课累计，几个小时里零散撞两次就误判成"连续 3 次"提前收工
         anti_spider_hits = 0
-        if not was_finished:
-            handled_chapters += 1
-            maybe_rest()
+        _count_work()
 
         if result == -1:  # 退出当前课程
             break

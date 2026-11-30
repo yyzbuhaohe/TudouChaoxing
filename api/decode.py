@@ -217,10 +217,12 @@ def decode_course_card(
     
     # 处理所有附件任务
     cards = cards_data.get("attachments", [])
-    job_list, passed_jobs = _process_attachment_cards(cards)
+    job_list, passed_jobs, unsupported = _process_attachment_cards(cards)
     if include_passed:
         # 已通过的任务点单独返回，供日志提示与巡检展示，不参与执行
         job_info["passed_jobs"] = passed_jobs
+    if unsupported:
+        job_info["unsupported"] = unsupported
 
     return job_list, job_info
 
@@ -277,7 +279,7 @@ def _describe_card(card: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _process_attachment_cards(cards: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _process_attachment_cards(cards: List[Dict[str, Any]]):
     """
     处理所有附件任务卡片
 
@@ -285,10 +287,15 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> Tuple[List[Dict[st
         cards: 附件任务卡片列表
 
     Returns:
-        (待执行的任务列表, 已通过的任务点摘要列表)
+        (待执行的任务列表, 已通过的任务点摘要列表, 程序不处理的类型列表)
+
+    第三个返回值是为了区分"这章真的没任务"和"这章的任务程序不会做"。
+    以前两者都表现为 job_list 为空，上层一律当成"软风控"，于是一章问卷调查
+    能骗走 20 分钟冷却 + 一次风控计数。
     """
     job_list = []
     passed_list = []
+    unsupported = []
 
     for card in cards:
         # 已完成的任务点不再执行，但要记下来，便于告诉用户"这个已经看过了"
@@ -298,10 +305,17 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> Tuple[List[Dict[st
             
         # 处理不同类型的任务
         if card.get("job", False) == False:
-            # 处理阅读类型任务
+            # 没有 job 标记的卡片：可能是阅读任务，也可能是问卷/直播/讨论这类程序不做的
             read_job = _process_read_task(card)
             if read_job:
                 job_list.append(read_job)
+            else:
+                prop = card.get("property") or {}
+                unsupported.append({
+                    "type": card.get("type") or prop.get("module") or "unknown",
+                    "module": prop.get("module", ""),
+                    "title": prop.get("title", ""),
+                })
             continue
             
         # 根据任务类型处理
@@ -318,22 +332,43 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> Tuple[List[Dict[st
             work_job = _process_work_task(card)
             if work_job:
                 job_list.append(work_job)
+        else:
+            # 问卷(insertvote) / 直播 / 讨论 这类，程序不做，但要记下来告诉上层
+            prop = card.get("property") or {}
+            unsupported.append({
+                "type": card_type or prop.get("module") or "unknown",
+                "module": prop.get("module", ""),
+                "title": prop.get("title", ""),
+            })
 
-    return job_list, passed_list
+    return job_list, passed_list, unsupported
 
 
 def _process_read_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """处理阅读类型任务"""
-    if not (card.get("type") == "read" and not card.get("property", {}).get("read", False)):
+    """处理阅读类型任务（module=insertreadV2）
+
+    踩过的坑：以前这里要求 `property.read` 为假才认，但超星恰恰是用
+    `read: true` 标记"这是一个阅读任务"。于是所有阅读任务被当成"已经读过"丢掉
+    → 本章任务点列表为空 → 上层看到 jobCount>0 就判成"软风控"，
+    白等 5+16 分钟再跳过。云端 6 轮 372 分钟零成果，一半是这个假象。
+    """
+    prop = card.get("property") or {}
+    module = str(prop.get("module") or "")
+    if card.get("type") != "read" and not module.startswith("insertread"):
         return None
-        
+
+    # jobid 一般藏在 property._jobid（形如 read-214424201），顶层 jobid 常常为 None
+    jobid = card.get("jobid") or prop.get("_jobid") or ""
+    if not jobid and prop.get("id"):
+        jobid = "read-%s" % prop.get("id")
+
     return {
-        "title": card.get("property", {}).get("title", ""),
+        "title": prop.get("title", ""),
         "type": "read",
-        "id": card.get("property", {}).get("id", ""),
-        "jobid": card.get("jobid", ""),
+        "id": prop.get("id", ""),
+        "jobid": jobid,
         "jtoken": card.get("jtoken", ""),
-        "mid": card.get("mid", ""),
+        "mid": card.get("mid") or prop.get("mid", ""),
         "otherinfo": card.get("otherInfo", ""),
         "enc": card.get("enc", ""),
         "aid": card.get("aid", "")

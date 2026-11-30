@@ -452,9 +452,19 @@ class Chaoxing:
         # logger.trace(f"原始任务点列表内容:\n{_resp.text}")
         if not valid_seen:
             return [], {"invalid": True}
-        # 软风控：页面正常（200、有 mArg）但卡片是 0 个，而课程页明确说这章有任务点。
-        # 这种最坑——看起来像"这章没任务"，其实是超星把卡片抽走了。
+        # 阅读任务提交要 knowledgeid，这里一并带出去
+        job_info.setdefault("knowledgeid", _knowledgeid)
+        # 页面正常但一个可执行任务都没有时，要先分清两种完全不同的情况：
+        #   a) 这章只有"程序不处理"的任务（问卷调查 insertvote / 直播 / 讨论）
+        #      —— 不是风控，跳过就好，白等 20 分钟纯属浪费
+        #   b) 真的被抽空了（软风控）—— 课程页说这章有任务点，页面却一个卡片都没有
         if job_count and not job_list and not passed_jobs:
+            if job_info.get("unsupported"):
+                kinds = "、".join(sorted({u.get("type") or "未知" for u in job_info["unsupported"]}))
+                logger.info(
+                    "本章任务点只有程序不处理的类型（%s），按跳过处理，不计风控" % kinds
+                )
+                return [], job_info
             raise AntiSpiderError("任务点页面返回空卡片(软风控)，本章实际有 %d 个任务点" % job_count)
         # num=0..6 每轮都会带回同一批卡片, 同一个任务点会重复出现, 必须去重
         seen_job = set()
@@ -1074,6 +1084,14 @@ class Chaoxing:
             _resp_json = _resp.json()
         except ValueError:
             logger.error("阅读任务返回非 JSON（疑似风控页面），本次结果未知")
+            return self.StudyResult.ERROR
+        # 以前这里不管 status 一律返回 SUCCESS，超星回 {"msg":"无效的请求参数","status":false}
+        # 也会被记成"刷完了"，等于自己骗自己。
+        if _resp_json.get("status") is not True:
+            logger.warning(
+                "阅读任务提交被拒（%s）-> 本章阅读任务跳过，需要你自己点开读一下：%s"
+                % (_resp_json.get("msg", "无返回信息"), _job.get("title", "")[:30])
+            )
             return self.StudyResult.ERROR
         logger.info(f"阅读任务学习 -> {_resp_json.get('msg', '')}")
         return self.StudyResult.SUCCESS
