@@ -303,38 +303,42 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]):
             passed_list.append(_describe_card(card))
             continue
             
-        # 处理不同类型的任务
-        if card.get("job", False) == False:
-            # 没有 job 标记的卡片：可能是阅读任务，也可能是问卷/直播/讨论这类程序不做的
+        # 按 card["type"] 派发。
+        # 以前这里先看 card["job"] 是否为假，假的统统送进阅读分支 —— 但文档任务点
+        # 恰好没有 job 字段，于是全被当成"阅读→不是→丢掉"，文档任务从来没被刷过
+        # （2026-12 单片机那门课 40 章各带一个"文档"任务点，就是这么漏的）。
+        card_type = card.get("type", "")
+        prop = card.get("property") or {}
+        if card_type == "read":
             read_job = _process_read_task(card)
             if read_job:
                 job_list.append(read_job)
             else:
-                prop = card.get("property") or {}
                 unsupported.append({
-                    "type": card.get("type") or prop.get("module") or "unknown",
-                    "module": prop.get("module", ""),
+                    "type": card_type, "module": prop.get("module", ""),
                     "title": prop.get("title", ""),
                 })
-            continue
-            
-        # 根据任务类型处理
-        card_type = card.get("type", "")
-        if card_type == "video":
+        elif card_type == "video":
             video_job = _process_video_task(card)
             if video_job:
                 job_list.append(video_job)
         elif card_type == "document":
             doc_job = _process_document_task(card)
-            if doc_job:
+            if doc_job and doc_job.get("jobid"):
                 job_list.append(doc_job)
+            else:
+                # 文档任务点经常连 jobid 都没有（单片机那门课 40 章都是这样），
+                # 没有 jobid 就没法上报进度，只能明说"这个不做"
+                unsupported.append({
+                    "type": "document", "module": prop.get("module", ""),
+                    "title": prop.get("title", ""),
+                })
         elif card_type == "workid":
             work_job = _process_work_task(card)
             if work_job:
                 job_list.append(work_job)
         else:
             # 问卷(insertvote) / 直播 / 讨论 这类，程序不做，但要记下来告诉上层
-            prop = card.get("property") or {}
             unsupported.append({
                 "type": card_type or prop.get("module") or "unknown",
                 "module": prop.get("module", ""),
