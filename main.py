@@ -458,8 +458,33 @@ def _add_pending(course: dict, point: dict, job: dict) -> None:
     jid = str(job.get("jobid", ""))
     if jid and jid not in ch["jobs"]:
         ch["jobs"].append(jid)
+    if jid:
+        # 记下这个任务点失败了几轮。永远失败的视频（比如那个上报必 403 的）
+        # 不然会每轮都重播一遍，白烧一整段播放时间。
+        fails = ch.setdefault("fails", {})
+        fails[jid] = int(fails.get(jid, 0)) + 1
+        if fails[jid] >= GIVE_UP_AFTER:
+            logger.error(
+                f"该任务点已连续 {fails[jid]} 轮失败，本轮起不再尝试（需要人工看一眼）: "
+                f"{point.get('title', '')} / {job.get('name', '')[:40]}"
+            )
     _save_pending(data)
     logger.warning(f"已记入重试清单(下一轮优先): {point.get('title', '')} / {job.get('name', '')[:40]}")
+
+
+def _pending_fails(course: dict, point, job: dict) -> int:
+    """这个任务点已经连续失败过几轮了。"""
+    if point is None:
+        return 0
+    data = _load_pending()
+    cid = str(course.get("courseId", ""))
+    ch = (data.get(cid) or {}).get("chapters", {}).get(str(point.get("id", "")))
+    if not isinstance(ch, dict):
+        return 0
+    fails = ch.get("fails")
+    if not isinstance(fails, dict):
+        return 0
+    return int(fails.get(str(job.get("jobid", "")), 0) or 0)
 
 
 def _drop_pending(course: dict, point: dict, job: dict) -> None:
@@ -471,6 +496,9 @@ def _drop_pending(course: dict, point: dict, job: dict) -> None:
     jid = str(job.get("jobid", ""))
     if jid in ch["jobs"]:
         ch["jobs"].remove(jid)
+    fails = ch.get("fails")
+    if isinstance(fails, dict):
+        fails.pop(jid, None)
     if not ch["jobs"]:
         data[cid]["chapters"].pop(str(point.get("id", "")), None)
     if not data.get(cid, {}).get("chapters"):
@@ -482,6 +510,9 @@ def _drop_pending(course: dict, point: dict, job: dict) -> None:
 # 实测代价：Unit2KeySentenceStructures.mp4 每播完 7:25 就被 403 拒一次，
 # 外层冷却 6 分钟后整章重试 → 又从头播一遍，3.5 小时里 43 次 403、只完成 7 个视频。
 _VIDEO_FORBIDDEN: dict = {}
+
+# 同一个任务点连续失败这么多轮就不再尝试（记录在 retry_pending.json 里）
+GIVE_UP_AFTER = 3
 
 
 def _mark_work(stats):
@@ -521,6 +552,13 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
             )
             if point is not None:
                 _add_pending(course, point, job)
+            return
+        _fails = _pending_fails(course, point, job)
+        if _fails >= GIVE_UP_AFTER:
+            logger.error(
+                f"该视频已连续 {_fails} 轮刷失败，不再重试（要人工看一眼）: "
+                f"{job.get('name', '')[:40]}"
+            )
             return
         _mark_work(stats)
         logger.trace(f"识别到视频任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
@@ -671,6 +709,15 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
     point_list = chaoxing.get_course_point(
         course["courseId"], course["clazzId"], course["cpi"]
     )
+    points = point_list.get("points") if isinstance(point_list, dict) else None
+    if not points:
+        # 章节页被风控 / 改版时解码结果是空的。不报警的话，这门课会被静默算成
+        # "没有要做的章节"，看起来像已经刷完了。
+        logger.warning(
+            f"课程《{course.get('title', '?')}》章节列表为空（可能被风控或页面改版），"
+            "本门课跳过，下一轮再试"
+        )
+        return
 
     # 上一轮被 403 挡下的章节排到最前面, 趁登录态新鲜先啃硬骨头
     _pend = _load_pending().get(str(course["courseId"]), {}).get("chapters", {})
@@ -827,9 +874,10 @@ def filter_courses(all_course, course_list):
     course_task = []
     matched = set()
     for course in all_course:
-        if str(course["courseId"]).strip() in wanted:
+        cid = str(course["courseId"]).strip()
+        if cid in wanted:
             course_task.append(course)
-            matched.add(str(course["courseId"]).strip())
+            matched.add(cid)
 
     missing = [c for c in wanted if c not in matched]
     if missing:
@@ -841,7 +889,17 @@ def filter_courses(all_course, course_list):
             logger.warning("配置的课程 ID 一个都没匹配上, 本次改为处理全部课程（建议核对 ID）")
         course_task = all_course
 
-    return course_task
+    # 去重：账号课程列表里确实有重复项（实测 266051815 乒乓球 出现过两次），
+    # 不去重就是整门课白刷第二遍。两条分支都要过这一关。
+    unique, seen = [], set()
+    for course in course_task:
+        cid = str(course.get("courseId", "")).strip()
+        if cid in seen:
+            logger.info(f"课程列表里有重复项，已跳过重复的: {course.get('title', cid)}")
+            continue
+        seen.add(cid)
+        unique.append(course)
+    return unique
 
 
 def print_tiku_report(chaoxing):
@@ -941,12 +999,23 @@ def main():
                 pause = random.uniform(*COURSE_SWITCH_DELAY)
                 logger.info(f"切换到下一门课, 先休息 {pause:.0f} 秒")
                 time.sleep(pause)
-            process_course(
-                chaoxing, course, notopen_action, speed,
-                solve_only=solve_only, max_chapters=max_chapters, video_only=video_only,
-                chapter_delay_min=chapter_delay_min, chapter_delay_max=chapter_delay_max,
-                rest_every=rest_every, rest_min=rest_min, rest_max=rest_max,
-            )
+            # 单门课出问题（章节页被风控、结构改版、解码炸了）不能拖垮整轮：
+            # 以前这里直接裸调，一门课抛异常整轮就结束了，后面几门课一节都不跑。
+            try:
+                process_course(
+                    chaoxing, course, notopen_action, speed,
+                    solve_only=solve_only, max_chapters=max_chapters, video_only=video_only,
+                    chapter_delay_min=chapter_delay_min, chapter_delay_max=chapter_delay_max,
+                    rest_every=rest_every, rest_min=rest_min, rest_max=rest_max,
+                )
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:  # noqa: BLE001
+                logger.error(
+                    f"课程《{course.get('title', '?')}》处理失败, 跳过这门课继续下一门: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                logger.debug(traceback.format_exc())
         
         logger.info("所有课程学习任务已完成")
         print_tiku_report(chaoxing)
