@@ -246,23 +246,44 @@ def init_config():
 
 
 class RollBackManager:
-    """课程回滚管理器，避免无限回滚"""
+    """课程回滚管理器，避免无限回滚。
+
+    这里踩过一个真·死循环：原来 new_job() 只要"换章"就把 rollback_times 清零，
+    而回滚的定义就是"退回上一章、处理完、再回到这一章" —— 于是每次回到卡住的那章
+    计数都已经被清零，永远到不了 3 次上限，两章之间无限来回。
+    未开放章节（notopen_action=retry 是云端默认值）一撞上就是这个局面。
+
+    改法：按章节 id 分别计数，换章只更新"当前在哪"，绝不清零。
+    """
+
+    LIMIT = 3
+
     def __init__(self):
-        self.rollback_times = 0
+        self.rollback_times = 0          # 当前章节累计回滚次数
         self.rollback_id = ""
+        self._counts: dict = {}
 
     def add_times(self, id: str):
-        """增加回滚次数"""
-        if id == self.rollback_id and self.rollback_times == 3:
-            raise MaxRollBackExceeded("回滚次数已达3次, 请手动检查学习通任务点完成情况")
-        else:
-            self.rollback_times += 1
+        """记一次回滚。同一章累计到 3 次就抛异常，让上层停掉这门课。"""
+        key = str(id)
+        self._counts[key] = self._counts.get(key, 0) + 1
+        self.rollback_id = key
+        self.rollback_times = self._counts[key]
+        logger.warning(
+            "章节 %s 第 %d 次回滚（上限 %d）" % (key, self.rollback_times, self.LIMIT)
+        )
+        if self.rollback_times >= self.LIMIT:
+            raise MaxRollBackExceeded(
+                "章节 %s 已回滚 %d 次仍未通过，请手动检查该章任务点（可能是上一章的测验没提交）"
+                % (key, self.rollback_times)
+            )
 
     def new_job(self, id: str):
-        """设置新任务，重置回滚次数"""
-        if id != self.rollback_id:
-            self.rollback_id = id
-            self.rollback_times = 0
+        """更新"当前在哪一章"。**不清零计数** —— 清零就是那个死循环的来源。"""
+        key = str(id)
+        if key != self.rollback_id:
+            self.rollback_id = key
+            self.rollback_times = self._counts.get(key, 0)
 
 
 def init_chaoxing(common_config, tiku_config):
@@ -457,6 +478,12 @@ def _drop_pending(course: dict, point: dict, job: dict) -> None:
     _save_pending(data)
 
 
+# 本轮里"上报反复被拒(403)"的视频计数：同一个视频不许重播第二遍。
+# 实测代价：Unit2KeySentenceStructures.mp4 每播完 7:25 就被 403 拒一次，
+# 外层冷却 6 分钟后整章重试 → 又从头播一遍，3.5 小时里 43 次 403、只完成 7 个视频。
+_VIDEO_FORBIDDEN: dict = {}
+
+
 def _mark_work(stats):
     """标记"这一章真的动手做了任务"，供 --max-chapters 计数。
 
@@ -487,6 +514,14 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
         return
     # 视频任务
     if job["type"] == "video":
+        if _VIDEO_FORBIDDEN.get(job_id, 0) >= 1:
+            # 已经撞过 403 了，重播一遍还是同样结局，直接跳过留给下一轮
+            logger.warning(
+                f"该视频上报已被拒过(403)，本轮不再重播: {job.get('name', '')[:40]}"
+            )
+            if point is not None:
+                _add_pending(course, point, job)
+            return
         _mark_work(stats)
         logger.trace(f"识别到视频任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
         # 超星的接口没有返回当前任务是否为Audio音频任务
@@ -508,6 +543,7 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
         if chaoxing.StudyResult.is_failure(video_result):
             # 视频上报反复被拒（403）几乎都是风控，继续一个个试只会让风控更严
             if video_result == chaoxing.StudyResult.FORBIDDEN:
+                _VIDEO_FORBIDDEN[job_id] = _VIDEO_FORBIDDEN.get(job_id, 0) + 1
                 raise AntiSpiderError("视频上报连续被拒(403)，疑似风控")
             logger.warning(
                 f"出现异常任务 -> 任务章节: {course['title']} 任务ID: {job['jobid']}, 已跳过"
@@ -769,6 +805,14 @@ def filter_courses(all_course, course_list):
         for course in all_course:
             print(f"ID: {course['courseId']} 课程名: {course['title']}")
         print("*" * 28)
+        # 云端（Actions）没有终端，input() 要么 EOF 要么直接挂住。
+        # 与其让它卡到 150 分钟超时，不如当场报一句人话。
+        if not sys.stdin or not sys.stdin.isatty():
+            raise InputFormatError(
+                "没有配置课程 ID，而当前环境不能交互输入（云端 Actions 就是这样）。"
+                "请把课程 ID 填进 config.ini 的 course_list，或仓库 Secret 的 CHX_COURSE。"
+                "上面已经列出了所有课程的 ID，复制过来即可。"
+            )
         try:
             course_list = input(
                 "请输入想要学习的课程列表,以逗号分隔,例: 2151141,189191,198198\n"

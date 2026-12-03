@@ -176,10 +176,31 @@ def test_filter_courses_falls_back_to_all_with_warning():
 
 def test_filter_courses_empty_list_asks_then_uses_input(monkeypatch):
     """course_list 为空是"交互式选课"，不是 bug：喂一行输入应该按输入筛。"""
+
+    class _TTY:
+        def isatty(self):
+            return True
+
+        def readline(self, *a, **k):
+            return "222\n"
+
     courses = [{"courseId": "111", "title": "A"}, {"courseId": "222", "title": "B"}]
+    monkeypatch.setattr("sys.stdin", _TTY())
     monkeypatch.setattr("builtins.input", lambda *a, **kw: "222")
     picked = main_mod.filter_courses(courses, None)
     assert [c["courseId"] for c in picked] == ["222"]
+
+
+def test_filter_courses_refuses_to_hang_without_tty(monkeypatch):
+    """云端没有终端：不能傻等 input()，要当场报一句人话（否则卡到 150 分钟超时）。"""
+
+    class _NoTTY:
+        def isatty(self):
+            return False
+
+    monkeypatch.setattr("sys.stdin", _NoTTY())
+    with pytest.raises(main_mod.InputFormatError):
+        main_mod.filter_courses([{"courseId": "111", "title": "A"}], None)
 
 
 # ---------------- 视频上报状态码 ----------------
