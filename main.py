@@ -710,7 +710,9 @@ def process_chapter(chaoxing, course, point, RB, notopen_action, speed, auto_ski
             return 1, auto_skip_notopen
         if RB.rollback_times > 0:
             logger.trace(f"回滚中 尝试空页面任务, 任务章节: {course['title']}")
-            chaoxing.study_emptypage(course, point)
+            # 返回值以前直接丢：空页面任务失败完全无感知，回滚要的"解锁动作"没做成也没人知道
+            if chaoxing.StudyResult.is_failure(chaoxing.study_emptypage(course, point)):
+                logger.warning(f"空页面任务未完成: {point.get('title', '')[:30]}")
         return 1, auto_skip_notopen  # 继续下一章节
     
     # 遍历所有任务点

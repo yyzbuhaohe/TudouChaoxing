@@ -1262,6 +1262,18 @@ class Chaoxing:
         if _resp.status_code != 200:
             logger.error(f"空页面任务失败 -> [{_resp.status_code}]{_chapterId['title']}")
             return self.StudyResult.ERROR
-        else:
-            logger.info(f"空页面任务完成 -> {_chapterId['title']}")
-            return self.StudyResult.SUCCESS
+        # 这个站点的通病：200 也可能是失败（风控壳页 / status:false）。
+        # 只看状态码就是在给自己发"成功"奖状。
+        if self._looks_blocked(_resp):
+            raise AntiSpiderError("空页面任务被风控拦截，需要输入图形验证码")
+        try:
+            _body = _resp.json()
+        except ValueError:
+            _body = None
+        if isinstance(_body, dict) and _body.get("status") is False:
+            logger.error(
+                f"空页面任务被拒（{_body.get('msg', '无返回信息')}）-> {_chapterId.get('title', '')}"
+            )
+            return self.StudyResult.ERROR
+        logger.info(f"空页面任务完成 -> {_chapterId['title']}")
+        return self.StudyResult.SUCCESS
