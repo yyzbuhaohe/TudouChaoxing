@@ -326,15 +326,20 @@ def init_chaoxing(common_config, tiku_config):
 def handle_not_open_chapter(notopen_action, point, tiku, RB, auto_skip_notopen=False):
     """处理未开放章节"""
     if notopen_action == "retry":
-        # 默认处理方式：重试
+        # 默认处理方式：重试上一章
         # 针对题库启用情况
         if not tiku or tiku.DISABLE or not tiku.SUBMIT:
-            # 未启用题库或未开启题库提交, 章节检测未完成会导致无法开始下一章, 直接退出
-            logger.error(
-                "章节未开启, 可能由于上一章节的章节检测未完成, 也可能由于该章节因为时效已关闭，"
-                "请手动检查完成并提交再重试。或者在配置中配置(自动跳过关闭章节/开启题库并启用提交)"
+            # 题库没启用 / 只保存不提交时，上一章的测验永远不会被提交，这一章就永远锁着。
+            # 以前这里 return -1 直接结束整门课：云端 workflow 的 submit 默认输入就是
+            # false（文档写的是"只保存，你自己去提交"），于是第一次撞上未开放章节，
+            # 这本课剩下的章节一节都不跑了 —— 静默漏刷一整门课。
+            # 现在只跳过这一章，后面的章节继续试（万一有已开放的）。
+            logger.warning(
+                "章节「%s」未开放，而当前是「只保存不提交」或题库未启用（上一章测验不会自动提交），"
+                "跳过这一章继续往后跑；要连测验一起提交请把 tiku.submit 设为 true"
+                % point.get("title", "")
             )
-            return -1  # 退出标记
+            return 1  # 跳过本章，继续下一章
         RB.add_times(point["id"])
         return 0  # 重试上一章节
         
@@ -566,16 +571,12 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
         video_result = chaoxing.study_video(
             course, job, job_info, _speed=speed, _type="Video"
         )
-        if chaoxing.StudyResult.is_failure(video_result):
-            # 403 基本都是 cookie 被踢, 换一份新会话再试, 比直接跳过有效
-            logger.warning(f"视频上报被拒(疑似登录态失效), 刷新会话后重试: {job.get('name', '')[:40]}")
-            if chaoxing.refresh_session():
-                time.sleep(random.uniform(6, 12))
-                video_result = chaoxing.study_video(
-                    course, job, job_info, _speed=speed, _type="Video"
-                )
-        if chaoxing.StudyResult.is_failure(video_result):
-            logger.warning("当前任务非视频任务, 正在尝试音频任务解码")
+        # 这里原来会「换会话后把同一个视频从头再播一遍」，而 cookie 活着时
+        # refresh_session() 什么都没换（study_video 每次自己建 session），纯空转；
+        # 再叠上后面的 Audio 兜底，一个视频能被完整播 3 遍。
+        # 现在只保留一次「可能其实是音频」的类型兜底：最多播 2 遍。
+        if chaoxing.StudyResult.is_failure(video_result) and video_result != chaoxing.StudyResult.FORBIDDEN:
+            logger.warning("当前任务可能不是视频任务, 尝试按音频解码一次: %s" % job.get("name", "")[:40])
             video_result = chaoxing.study_video(
                 course, job, job_info, _speed=speed, _type="Audio")
         if chaoxing.StudyResult.is_failure(video_result):
@@ -862,8 +863,17 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
             break
         elif result == 0:  # 重试前一章节
             # 以前直接 __point_index -= 1，第一章回滚时会变成 -1，
-            # 取到 points[-1] 也就是"跳去最后一章"，整门课就乱序了
-            __point_index = max(0, __point_index - 1)  # 默认第一个任务总是开放的
+            # 取到 points[-1] 也就是"跳去最后一章"，整门课就乱序了。
+            # 但也别用 max(0, idx-1) 兜底：idx 本来就是 0 时它会原地自旋，
+            # 三次回滚后 MaxRollBackExceeded，几十秒就把整门课结束了。
+            if __point_index == 0:
+                logger.warning(
+                    "第一章未开放且没有上一章可回滚，跳过本章继续往后: %s"
+                    % str(point.get("title", ""))[:30]
+                )
+                __point_index += 1
+            else:
+                __point_index -= 1
         else:  # 继续下一章节
             __point_index += 1
 
@@ -1005,7 +1015,16 @@ def main():
         
         # 获取所有的课程列表
         all_course = chaoxing.get_course_list()
-        
+
+        # 课程列表读空 = cookie 失效 / 课程页被风控换成空壳 / 页面改版。
+        # 以前这里不管，filter_courses 返回空列表，最后照样打印「所有课程学习任务已完成」并推送成功通知，
+        # 整轮静默漏刷。现在直接按失败处理，让 Actions 标红、人能看见。
+        if not all_course:
+            raise LoginError(
+                "课程列表是空的：多半是 cookie 失效或课程页被风控。"
+                "回配置工具的「⑦ 登录态」重新点一次「一键：登录 + 传云端」，再跑一轮。"
+            )
+
         # 过滤要学习的课程
         course_task = filter_courses(all_course, common_config.get("course_list"))
         

@@ -533,6 +533,12 @@ class Chaoxing:
             if state in (self.COOKIE_ALIVE, self.COOKIE_UNKNOWN):
                 logger.info("cookie 仍然有效，只换新会话，不重新登录")
                 return True
+            if state == self.COOKIE_BLOCKED:
+                # 正在被风控时做密码登录，恰恰是本项目一直想避免的动作：
+                # 多一条异地登录记录、封锁概率更高，而且登录成功也救不了风控。
+                # 交给上层冷却等一等更靠谱。
+                logger.warning("cookie 当前被风控(blocked)，不做密码登录，交给冷却重试")
+                return False
             state = self.login()
             self.login_mode = "password"
             if isinstance(state, dict):
@@ -586,17 +592,17 @@ class Chaoxing:
             )
             resp = _session.get(_url)
             _state = resp.status_code
+            # 风控判定必须排在状态码分支之前：超星有时用 200 返回验证码页。
+            # 以前 200 先命中，resp.json() 抛 ValueError，被记成 502「网络抖动」，
+            # 于是每 30~90 秒硬撞一次，直到片尾闸才退出（20 分钟的视频要撞 40 次）。
+            if self._looks_blocked(resp):
+                logger.warning("视频上报被风控拦截(HTTP %s)，停止本次上报" % resp.status_code)
+                return {"isPassed": False}, 403
             if resp.status_code == 200:
                 _success = True
                 break  # 如果返回为200正常, 则跳出循环
             elif resp.status_code == 403:
                 continue  # 如果出现403无权限报错, 则继续尝试不同的rt参数
-            elif self._looks_blocked(resp):
-                # 202 + 验证码页：这就是风控。之前这里不认 202，返回 ({"isPassed": False}, 202)，
-                # 上层只把 403 当风控，于是同一个任务点被无限重试，
-                # 实测一个 716 秒的视频把 350 分钟预算全吃光（1750 次上报，全是 202）。
-                logger.warning("视频上报被风控拦截(HTTP %s)，停止本次上报" % resp.status_code)
-                return {"isPassed": False}, 403
         if _success:
             try:
                 return resp.json(), 200
@@ -659,7 +665,13 @@ class Chaoxing:
                     _playingTime,
                     _type,
                 )
-                if not _isPassed or _isPassed.get("isPassed"):
+                if not isinstance(_isPassed, dict) or not _isPassed:
+                    # 接口回 200 但 body 是空字典/空数组/null/空串：协议级异常。
+                    # 以前这一句被当成「播完了」，直接记 SUCCESS，还会把任务点从重试清单删掉——
+                    # 一秒都没播也算完成。
+                    logger.warning("视频上报返回空内容（协议异常），本任务点按失败处理")
+                    return self.StudyResult.ERROR
+                if _isPassed.get("isPassed"):
                     break
                 if not _isPassed.get("isPassed") and state == 403:
                     return self.StudyResult.FORBIDDEN
@@ -711,12 +723,28 @@ class Chaoxing:
             - re module for regular expression matching
         """
         _session = init_session()
-        _url = f"https://mooc1.chaoxing.com/ananas/job/document?jobid={_job['jobid']}&knowledgeid={re.findall(r'nodeId_(.*?)-', _job['otherinfo'])[0]}&courseid={_course['courseId']}&clazzid={_course['clazzId']}&jtoken={_job['jtoken']}&_dc={get_timestamp()}"
+        # otherinfo 格式是 nodeId_123456-cpi_789；格式变了直接报错返回，
+        # 别让一个脏数据抛 IndexError 把这一章剩下的任务点全带走。
+        _matched = re.findall(r"nodeId_(.*?)-", str(_job.get("otherinfo", "") or ""))
+        if not _matched:
+            logger.warning(f"文档任务的 otherinfo 不含 nodeId，跳过: {_job.get('jobid', '')}")
+            return self.StudyResult.ERROR
+        _url = f"https://mooc1.chaoxing.com/ananas/job/document?jobid={_job['jobid']}&knowledgeid={_matched[0]}&courseid={_course['courseId']}&clazzid={_course['clazzId']}&jtoken={_job['jtoken']}&_dc={get_timestamp()}"
         _resp = _session.get(_url)
         if self._looks_blocked(_resp):
             raise AntiSpiderError("文档任务提交被风控拦截，需要输入图形验证码")
         if _resp.status_code != 200:
             logger.warning(f"文档任务提交失败(HTTP {_resp.status_code})")
+            return self.StudyResult.ERROR
+        # 只看 200 不够：这个接口和阅读接口一样会回 {"status":false,"msg":"无效的请求参数"}。
+        # 以前一律记成功 → 从重试清单删掉 → 以后再也不试，章节看起来"没任务了"。
+        try:
+            _body = _resp.json()
+        except ValueError:
+            logger.warning("文档任务返回非 JSON（疑似风控页），按失败处理")
+            return self.StudyResult.ERROR
+        if isinstance(_body, dict) and _body.get("status") is False:
+            logger.warning(f"文档任务提交被拒（{_body.get('msg', '无返回信息')}）")
             return self.StudyResult.ERROR
         return self.StudyResult.SUCCESS
 
@@ -952,6 +980,12 @@ class Chaoxing:
 
     def study_work(self, _course, _job, _job_info) -> StudyResult:
         if not self.tiku or getattr(self.tiku, "DISABLE", False):
+            # 题库没启用（没填 key / provider 写错 / [tiku] 段缺失）时这里以前静默返回成功：
+            # 测验一个都没做，却记成"做了"，还会占掉 --max-chapters 的名额。
+            logger.warning(
+                "题库未启用，跳过章节测验（不会提交也不会保存）-> %s；"
+                "请检查 config.ini 的 [tiku] 段与 key" % str(_job.get("jobid", ""))[:40]
+            )
             return self.StudyResult.SUCCESS
         # 保险: 考试任务点(workId 是 exam- 前缀)不走章节测验这条链路, 直接放过
         if str((_job or {}).get("jobid", "")).startswith("exam-"):
