@@ -553,6 +553,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except SystemExit:
+        # --selftest 走的是 SystemExit(0/1)，那不是崩溃。
+        # 以前这里连它一起记进 cloud_gui_error.log，于是"自检通过"也留一份错误日志。
+        raise
     except BaseException:
         import traceback
         try:

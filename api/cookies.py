@@ -31,6 +31,21 @@ import time
 
 from api.config import GlobalConst as gc
 
+
+class _LazyLogger:
+    """只在真要用的时候才去导入 api.logger（它会挂文件 sink，建 chaoxing.log）。"""
+
+    def __getattr__(self, item):
+        try:
+            from api.logger import logger as _l
+        except Exception:  # noqa: BLE001
+            import logging
+            _l = logging.getLogger(__name__)
+        return getattr(_l, item)
+
+
+logger = _LazyLogger()
+
 # 只认这几个 cookie 名 —— 超星登录态就靠它们，其它是统计/埋点用的，带了反而像爬虫
 KEY_COOKIES = ("_uid", "_d", "fid", "uf", "vc3", "UID", "JUTE_BKT", "_ck_domain")
 
@@ -49,8 +64,18 @@ def save_cookie_dict(data: dict) -> bool:
     """
     try:
         text = json.dumps(dict(data), ensure_ascii=False, indent=0, sort_keys=True)
-        with open(_path(), "w", encoding="utf-8", newline="\n") as fp:
+        # 先写临时文件再原子替换：本机一边刷课、一边在配置工具里重新登录时，
+        # 写一半被读到就是半截 JSON —— 会被当成"没有 cookie"，进而触发一次密码登录，
+        # 那正是这套 cookie 机制要避免的动作。
+        tmp = _path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
             fp.write(text)
+            fp.flush()
+            try:
+                os.fsync(fp.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, _path())
         try:
             os.chmod(_path(), 0o600)
         except OSError:
@@ -98,6 +123,9 @@ def use_cookies() -> dict:
     except UnicodeDecodeError:
         # 老格式是 pickle（二进制），按文本读会炸 —— 直接交给 pickle 分支
         raw = ""
+    except ValueError as exc:  # 极端情况：文件被别处写坏
+        logger.warning(f"cookies.txt 读取异常，按没有 cookie 处理: {exc}")
+        return {}
     if not raw:
         data = _read_pickle(path)
         if data:
@@ -195,6 +223,10 @@ def parse_cookie_text(text: str) -> dict:
         jar = {}
         for line in raw.splitlines():
             line = line.strip()
+            # 浏览器导出时 HttpOnly 的 cookie 前面会加 "#HttpOnly_"，那不是注释。
+            # 以前一律当注释跳过，于是 _uid/_d 这种关键字段全丢，has_cookie() 直接 False。
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
             if not line or line.startswith("#"):
                 continue
             parts = line.split("\t")

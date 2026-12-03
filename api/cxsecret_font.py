@@ -42,8 +42,11 @@ def resource_path(relative_path: str) -> str:
         # PyInstaller创建临时文件夹，定位路径
         base_path = sys._MEIPASS
     except Exception:
-        # 非打包环境，使用当前目录
-        base_path = os.path.abspath(".")
+        # 非打包环境：以本文件位置为准，别用 CWD。
+        # 用 os.path.abspath(".") 的话，从别的目录启动（桌面快捷方式、任务计划、
+        # 一键配置.bat 之外的调用方式）就会找不到字体表，char_map 直接是 0，
+        # 解密原样返回密文 —— 题目题干变成乱码还照发模型。（api/config.py 早为 cookies 修过同类问题）
+        base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     
     return os.path.join(base_path, relative_path)
 

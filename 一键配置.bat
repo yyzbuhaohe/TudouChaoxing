@@ -1,15 +1,22 @@
 @echo off
 rem ============================================================
 rem  Tudou Chaoxing - launcher
-rem  ASCII only on purpose: cmd.exe mis-parses UTF-8 multi-byte
-rem  lines inside batch files. Chinese messages live in the .py.
+rem  Messages are ASCII on purpose (cmd.exe on a cp936 console mangles
+rem  UTF-8 multi-byte lines). But the GUI filename IS Chinese, so we
+rem  must switch the console to UTF-8 first - otherwise the literal
+rem  below is read as GBK garbage and "if not exist" always fails.
 rem ============================================================
+chcp 65001 >nul 2>nul
 setlocal EnableExtensions
 cd /d "%~dp0"
 title Tudou Chaoxing - Config Tool
 
 rem ---------- 0) 目录完整性（在 ZIP 里直接双击会走到这里） ----------
-if not exist "配置工具.pyw" goto missing_files
+rem GUI 文件名用通配符解析，别把中文硬编码进 bat：
+rem 控制台代码页不是 65001 时，中文文件名的字节会被按 GBK 读成乱码，永远找不到文件。
+set "GUI="
+for %%F in (*.pyw) do if not defined GUI set "GUI=%%F"
+if not defined GUI goto missing_files
 if not exist "main.py" goto missing_files
 
 rem ---------- 1) 找可用的 Python（跳过 WindowsApps 占位版） ----------
@@ -24,12 +31,12 @@ rem ---------- 2) 自检：GUI 的两个前提 ----------
 "%PYEXE%" -c "import tkinter" >nul 2>nul
 if errorlevel 1 goto no_tk
 
-"%PYEXE%" -m py_compile "配置工具.pyw" >nul 2>nul
+"%PYEXE%" -m py_compile "%GUI%" >nul 2>nul
 if errorlevel 1 goto bad_syntax
 
 rem ---------- 3) 启动，并用 gui_error.log 探测是否秒崩 ----------
 if exist "gui_error.log" del "gui_error.log" >nul 2>nul
-start "" "%PYW%" "配置工具.pyw"
+start "" "%PYW%" "%GUI%"
 ping -n 5 127.0.0.1 >nul
 if exist "gui_error.log" goto launch_failed
 exit /b 0
@@ -44,7 +51,7 @@ echo     1) You double-clicked the .bat INSIDE the zip file. Unzip first,
 echo        then run it from the unzipped folder.
 echo     2) The download was incomplete - re-download the ZIP.
 echo.
-echo   Need these here:  配置工具.pyw  +  main.py
+echo   Need the .pyw file and main.py in this folder.
 echo.
 echo   Current folder: %CD%
 echo.
@@ -65,7 +72,7 @@ call :resolve_python
 if not defined PYEXE goto python_failed
 set "PYW=%PYEXE:python.exe=pythonw.exe%"
 if not exist "%PYW%" set "PYW=%PYEXE%"
-start "" "%PYW%" "配置工具.pyw"
+start "" "%PYW%" "%GUI%"
 ping -n 5 127.0.0.1 >nul
 if exist "gui_error.log" goto launch_failed
 echo.
@@ -94,7 +101,7 @@ exit /b 1
 
 :bad_syntax
 echo.
-echo   [X] 配置工具.pyw is broken (syntax error).
+echo   [X] The GUI file is broken (syntax error).
 echo   The download is probably corrupted - re-download the ZIP.
 echo.
 pause

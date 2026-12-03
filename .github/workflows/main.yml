@@ -136,7 +136,7 @@ jobs:
       - name: 4. 依赖自检
         # 少装一个包，后面跑十分钟才报错，不如这里先炸
         run: |
-          python -c "import loguru, requests, bs4, lxml, fontTools; print('deps ok')"
+          python -c "import loguru, requests, bs4, lxml, fontTools, pyaes, openai, httpx; print('deps ok')"
 
       - name: 5. 生成配置（账号密码从 Secrets 读，用脚本落盘，不打日志）
         # 不用 heredoc 直接写，避免密码被 Actions 日志回显

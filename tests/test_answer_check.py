@@ -58,6 +58,9 @@ def test_cut_换行优先且保留逗号内容_契约测试():
     assert cut("A,B\nC") == ["A,B", "C"]
 
 
+
+
+
 def test_cut_空答案返回None():
     assert cut("") is None
     assert cut("   ") is None
@@ -70,15 +73,27 @@ def test_cut_单字符答案():
 # ---------------------------------------------------------------- 单题校验
 
 
-@pytest.mark.parametrize("answer", ["A", "B", "ABCD", "a"])
-def test_check_single_单token通过(answer):
+@pytest.mark.parametrize("answer", ["A", "B", "a"])
+def test_check_single_单字母通过(answer):
     assert check_single(answer) is True
+
+
+def test_check_single_连写的多个字母不算单选():
+    """「ABCD」是多选题答案。以前它被判成合法单选（只数 token 个数），
+    提交到单选题里服务端照收、判错 —— 静默丢分。"""
+    assert check_single("ABCD") is False
 
 
 @pytest.mark.parametrize("answer", ["A,B", "A,B,C", "A，B"])
-def test_check_single_带逗号也通过_因换行优先(answer):
-    """无换行时整串算一个 token，长度 1，所以判为合法单选。宽松但不会误伤。"""
-    assert check_single(answer) is True
+def test_check_single_带逗号必须拒绝(answer):
+    """多选题答案不能当单选放行。
+
+    这条以前断言的是相反的结论（"无换行时整串算一个 token，所以合法"）——
+    那是把 bug 写成了契约：cut() 拿到第一个分隔符就 return，而第一个是换行符，
+    任何不含换行的串都会得到 1 项，于是 "A,B" 也判合法单选，
+    单选题提交两个选项，服务端照收但判错。外围审计 P-13 报的就是这个。
+    """
+    assert check_single(answer) is False
 
 
 @pytest.mark.parametrize("answer", ["", "A\nB", "\n"])

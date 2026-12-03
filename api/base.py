@@ -321,7 +321,9 @@ class Chaoxing:
         for marker in ("请输入验证码", "请先登录", "用户登录", "登录超时", "请重新登录"):
             if marker in text:
                 return self.COOKIE_DEAD
-        if "我的课程" in text or "courselistdata" in text or "mooc2-ans" in url:
+        # 注意别拿 "mooc2-ans" in url 当判据：探测用的 URL 本身就带这段，
+        # 那是恒真条件，任何 200 空壳页都会被判成 alive（cookie 失效也不会重新登录）。
+        if "我的课程" in text or "courselistdata" in text or "个人空间" in text:
             return self.COOKIE_ALIVE
         # 页面既不像登录页也不像课程页：可能是改版。别拿它判定失效，
         # 交给后面真实的业务请求去发现（那一步有重试和风控退避）。

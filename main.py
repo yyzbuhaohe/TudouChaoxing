@@ -307,8 +307,17 @@ def init_chaoxing(common_config, tiku_config):
     # 设置题库
     tiku = Tiku()
     tiku.config_set(tiku_config)  # 载入配置
-    tiku = tiku.get_tiku_from_config()  # 载入题库
-    tiku.init_tiku()  # 初始化题库
+    try:
+        tiku = tiku.get_tiku_from_config()  # 载入题库
+        tiku.init_tiku()  # 初始化题库
+    except Exception as exc:  # noqa: BLE001
+        # 以前 provider 写错或配置缺项是 KeyError 直接冒出去，用户只看到一行 KeyError: 'endpoint'。
+        raise InputFormatError(
+            "题库初始化失败：%s\n"
+            "  检查 config.ini 的 [tiku] 段：provider 要写对（TikuLLM / TikuYanxi / "
+            "TikuLike / TikuAdapter / AI / SiliconFlow），选中的那家需要的字段要填全。"
+            % exc
+        ) from exc
     
     # 获取查询延迟设置
     query_delay = tiku_config.get("delay", 0)
@@ -516,6 +525,9 @@ def _drop_pending(course: dict, point: dict, job: dict) -> None:
 # 外层冷却 6 分钟后整章重试 → 又从头播一遍，3.5 小时里 43 次 403、只完成 7 个视频。
 _VIDEO_FORBIDDEN: dict = {}
 
+# 本次运行里因为「章节未开放」被跳过的章（每门课开始时清零）
+_LOCKED_SKIPPED: dict = {"n": 0, "titles": []}
+
 # 同一个任务点连续失败这么多轮就不再尝试（记录在 retry_pending.json 里）
 GIVE_UP_AFTER = 3
 
@@ -551,12 +563,13 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
     # 视频任务
     if job["type"] == "video":
         if _VIDEO_FORBIDDEN.get(job_id, 0) >= 1:
-            # 已经撞过 403 了，重播一遍还是同样结局，直接跳过留给下一轮
+            # 已经撞过 403 了，重播一遍还是同样结局，直接跳过。
+            # 注意：这里**不能** _add_pending —— 章节级冷却会反复重试同一章，
+            # 每次都 +1 的话同一轮就能把这个视频的失败计数顶到 3，永久拉黑，
+            # 而 fails 只有成功时才清，等于这个任务点再也刷不了。
             logger.warning(
                 f"该视频上报已被拒过(403)，本轮不再重播: {job.get('name', '')[:40]}"
             )
-            if point is not None:
-                _add_pending(course, point, job)
             return
         _fails = _pending_fails(course, point, job)
         if _fails >= GIVE_UP_AFTER:
@@ -678,6 +691,10 @@ def process_chapter(chaoxing, course, point, RB, notopen_action, speed, auto_ski
     # 发现未开放章节, 根据配置处理
     try:
         if job_info.get("notOpen", False):
+            # 先记一笔：这门课有几章因为「锁着」被跳过。
+            # 只保存不提交（submit=false）时这是常态，收尾再喊「全部完成」就骗人了。
+            _LOCKED_SKIPPED["n"] += 1
+            _LOCKED_SKIPPED["titles"].append(str(point.get("title", ""))[:24])
             result = handle_not_open_chapter(
                 notopen_action, point, chaoxing.tiku, RB, auto_skip_notopen
             )
@@ -761,6 +778,8 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
     RB = RollBackManager()
     
     handled_chapters = 0
+    _LOCKED_SKIPPED["n"] = 0
+    _LOCKED_SKIPPED["titles"] = []
     anti_spider_hits = 0      # 本章连续被拦次数
     anti_spider_total = 0     # 整门课累计被拦次数（用于判断是不是账号级封锁）
     rest_done = 0
@@ -878,6 +897,13 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
                 __point_index -= 1
         else:  # 继续下一章节
             __point_index += 1
+
+    if _LOCKED_SKIPPED["n"]:
+        # 以前这些章被悄悄跳过，最后还打印「全部完成」，用户以为刷完了。
+        logger.warning(
+            "本门课有 %d 章因为「章节未开放」被跳过（多半是上一章的测验只保存没提交）：%s"
+            % (_LOCKED_SKIPPED["n"], "、".join(_LOCKED_SKIPPED["titles"][:6]))
+        )
 
 
 def filter_courses(all_course, course_list):
@@ -1062,9 +1088,20 @@ def main():
                 )
                 logger.debug(traceback.format_exc())
         
-        logger.info("所有课程学习任务已完成")
+        if _LOCKED_SKIPPED["n"]:
+            logger.warning(
+                "本轮结束，但有 %d 章因为「章节未开放」没能处理 —— 不是全刷完了。"
+                "要连章节测验一起提交，请把 config.ini 的 tiku.submit 设为 true。"
+                % _LOCKED_SKIPPED["n"]
+            )
+            logger.info("所有课程已走完一遍（含跳过的锁章）")
+        else:
+            logger.info("所有课程学习任务已完成")
         print_tiku_report(chaoxing)
-        notification.send(f"{PROJECT_NAME} : 所有课程学习任务已完成")
+        notification.send(
+            f"{PROJECT_NAME} : 所有课程学习任务已完成"
+            + ("（有 %d 章因未开放被跳过）" % _LOCKED_SKIPPED["n"] if _LOCKED_SKIPPED["n"] else "")
+        )
         
     except SystemExit as e:
         if e.code != 0:

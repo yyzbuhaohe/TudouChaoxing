@@ -101,8 +101,20 @@ def ini_get(cfg, section, key, default=""):
         return default
 
 
+def _ini_escape(value):
+    """写进 ini 之前把 % 转义成 %%。
+
+    main.py 读配置用的是默认 ConfigParser（开启 %(name)s 插值），
+    密码或 Key 里只要有一个裸 %，启动就抛 InterpolationSyntaxError，
+    而界面上完全看不出来。云端那份 make_config.py 早就这么转义了，本地这份漏了。
+    """
+    return str(value).replace("%", "%%")
+
+
 def write_ini_values(path, section, values):
     """就地改写 ini，保留原有注释和其它行；缺的键补到对应 section 末尾。"""
+
+    values = {k: _ini_escape(v) for k, v in dict(values).items()}
     lines = []
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8", errors="ignore") as fp:

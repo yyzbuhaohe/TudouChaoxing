@@ -33,6 +33,10 @@ except Exception as _llm_exc:  # ImportError 及模块内部依赖缺失都算
 # 关闭警告
 disable_warnings(exceptions.InsecureRequestWarning)
 
+class TikuConfigError(Exception):
+    """题库配置缺项（比 KeyError 好读）"""
+
+
 class CacheDAO:
     """
     @Author: SocialSisterYi
@@ -68,6 +72,13 @@ class CacheDAO:
         data[question] = answer
         self._write_cache(data)
 
+    def remove_cache(self, question: str) -> None:
+        """删掉一条缓存。用于「缓存里的答案与题型不符」这种历史脏数据。"""
+        data = self._read_cache()
+        if question in data:
+            data.pop(question, None)
+            self._write_cache(data)
+
 
 class Tiku:
     CONFIG_PATH = "config.ini"  # 默认配置文件路径
@@ -76,6 +87,21 @@ class Tiku:
     COVER_RATE = 0.8    # 覆盖率
     true_list = []
     false_list = []
+    def _need(self, key: str, default=None):
+        """取题库配置项。缺了就抛一条人话，而不是 KeyError: 'endpoint'。
+
+        五家旧 provider 原来都是 self._conf['x'] 直接取，config.ini 里少写一行
+        就是启动即崩，而且报错只有 KeyError，用户根本看不出缺的是哪一项。
+        """
+        value = (self._conf or {}).get(key)
+        if value is None or str(value).strip() == "":
+            if default is not None:
+                return default
+            raise TikuConfigError(
+                "题库 %s 缺少配置项 %s，请检查 config.ini 的 [tiku] 段" % (self.name, key)
+            )
+        return value
+
     def __init__(self) -> None:
         self._name = None
         self._api = None
@@ -171,24 +197,32 @@ class Tiku:
         q_info['title'] = sub(r'（\d+\.\d+分）$', '', q_info['title'])
         logger.debug(f"处理后标题：{q_info['title']}")
 
-        # 先过缓存
+        # 先过缓存（命中也要过一遍校验：缓存里可能塞着上一条没校验的错答案）
         cache_dao = CacheDAO()
         answer = cache_dao.get_cache(q_info['title'])
         if answer:
-            logger.info(f"从缓存中获取答案：{q_info['title']} -> {answer}")
-            return answer.strip()
-        else:
+            answer = answer.strip()
+            if check_answer(answer, q_info['type'], self):
+                logger.info(f"从缓存中获取答案：{q_info['title']} -> {answer}")
+                return answer
+            # 题型不符的老缓存（历史 bug 写进去的）直接丢掉，别让它永久污染；
+            # 丢掉之后要继续往下查，不是就这么算了。
+            logger.warning(f"缓存里的答案与题型不符，已丢弃：{q_info['title']} -> {answer}")
+            cache_dao.remove_cache(q_info['title'])
+            answer = None
+
+        if not answer:
             answer = self._query(q_info)
             if answer:
                 answer = answer.strip()
-                cache_dao.add_cache(q_info['title'], answer)
                 logger.info(f"从{self.name}获取答案：{q_info['title']} -> {answer}")
                 if check_answer(answer, q_info['type'], self):
+                    # 校验通过才写缓存：以前是先写后校验，被拒的错答案照样落盘，
+                    # 下一轮命中缓存直接返回、连校验都不跑了，错误被永久固化。
+                    cache_dao.add_cache(q_info['title'], answer)
                     return answer
-                else:
-                    logger.info(f"从{self.name}获取到的答案类型与题目类型不符，已舍弃")
-                    return None
-                    
+                logger.info(f"从{self.name}获取到的答案类型与题目类型不符，已舍弃")
+                return None
             logger.error(f"从{self.name}获取答案失败：{q_info['title']}")
         return None
     
@@ -223,7 +257,7 @@ class Tiku:
             return self
         available = ", ".join(sorted(self.get_available_providers()))
         try:
-            cls_name = self._conf['provider']
+            cls_name = self._need('provider')  # 漏写 provider 时给的是一句人话，不是 KeyError
         except (KeyError, TypeError):
             cls_name = ""
         if not cls_name:
@@ -310,7 +344,7 @@ class TikuYanxi(Tiku):
         return None
     
     def load_token(self): 
-        token_list = self._conf['tokens'].split(',')
+        token_list = str(self._need('tokens')).split(',')
         if self._token_index == len(token_list):
             # TOKEN 用完
             logger.error('TOKEN用完, 请自行更换再重启脚本')
@@ -390,13 +424,20 @@ class TikuLike(Tiku):
         return ret
     
     def update_times(self):
-        res = requests.post(
-            self.balance_api,
-            json={
-                'token': self._token,
-            },
-            verify=False
-        )
+        try:
+            res = requests.post(
+                self.balance_api,
+                json={
+                    'token': self._token,
+                },
+                verify=False,
+                # 以前没有 timeout：网络不通时这一句会在启动阶段无限挂住，
+                # 云端的 150 分钟预算就这么烧光，日志里一行错误都没有。
+                timeout=10,
+            )
+        except requests.exceptions.RequestException as exc:
+            logger.warning(f"查询 LIKE 令牌剩余次数失败（网络问题），本次忽略: {exc}")
+            return
         if res.status_code == 200:
             res_json = res.json()
             self._times = res_json["data"].get("balance",self._times)
@@ -405,18 +446,19 @@ class TikuLike(Tiku):
             logger.error('TOKEN出现错误，请检查后再试')
 
     def load_token(self): 
-        token = self._conf['tokens'].split(',')[-1] if ',' in self._conf['tokens'] else self._conf['tokens']
+        _raw_tokens = str(self._need('tokens'))
+        token = _raw_tokens.split(',')[-1] if ',' in _raw_tokens else _raw_tokens
         self._token = token
 
     def load_config(self):
-        self._search = self._conf['likeapi_search']
-        self._model = self._conf['likeapi_model']
+        self._search = self._need('likeapi_search')
+        self._model = self._need('likeapi_model')
         var_params = {"likeapi_search": self._search, "likeapi_model": self._model}
         config_params = {"likeapi_search": False, "likeapi_model": None}
 
         for k,v in config_params.items():
             if k in self._conf:
-                var_params[k] = self._conf[k]
+                var_params[k] = self._need(k)
             else:
                 var_params[k] = v
 
@@ -471,7 +513,7 @@ class TikuAdapter(Tiku):
 
     def _init_tiku(self):
         # self.load_token()
-        self.api = self._conf['url']
+        self.api = self._need('url')
 
 class AI(Tiku):
     # AI大模型答题实现
@@ -585,11 +627,11 @@ class AI(Tiku):
             return None
 
     def _init_tiku(self):
-        self.endpoint = self._conf['endpoint']
-        self.key = self._conf['key']
-        self.model = self._conf['model']
-        self.http_proxy = self._conf['http_proxy']
-        self.min_interval_seconds = int(self._conf['min_interval_seconds'])
+        self.endpoint = self._need('endpoint')
+        self.key = self._need('key')
+        self.model = self._need('model')
+        self.http_proxy = self._conf.get('http_proxy')
+        self.min_interval_seconds = int(self._need('min_interval_seconds', default='1'))
 class SiliconFlow(Tiku):
     """硅基流动大模型答题实现"""
     def __init__(self):
@@ -674,7 +716,7 @@ class SiliconFlow(Tiku):
     def _init_tiku(self):
         # 从配置文件读取参数
         self.api_endpoint = self._conf.get('siliconflow_endpoint', 'https://api.siliconflow.cn/v1/chat/completions')
-        self.api_key = self._conf['siliconflow_key']
+        self.api_key = self._need('siliconflow_key')
 
         self.model_name = self._conf.get('siliconflow_model', 'deepseek-ai/DeepSeek-V3')
 
