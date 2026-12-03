@@ -594,7 +594,15 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
     elif job["type"] == "document":
         _mark_work(stats)
         logger.trace(f"识别到文档任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
-        chaoxing.study_document(course, job)
+        # 返回值以前直接丢掉：文档刷失败既不打日志也不进重试清单，
+        # 章节照样往下走，最后显示"已完成"，属于最隐蔽的漏刷。
+        _result = chaoxing.study_document(course, job)
+        if chaoxing.StudyResult.is_failure(_result):
+            logger.warning(f"文档任务未完成, 已记入下一轮: {job.get('jobid', '')}")
+            if point is not None:
+                _add_pending(course, point, job)
+        elif point is not None:
+            _drop_pending(course, point, job)
     # 章节测验 / 作业任务
     elif job["type"] == "workid":
         # 考试任务点(带 exam- 前缀)不做: 取卷/交卷接口未验证, 而且交卷不可逆
@@ -603,12 +611,28 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
             return
         _mark_work(stats)
         logger.trace(f"识别到章节测验/作业任务, 任务章节: {course['title']} 任务ID: {job_id}")
-        chaoxing.study_work(course, job, job_info)
+        _result = chaoxing.study_work(course, job, job_info)
+        if chaoxing.StudyResult.is_failure(_result):
+            # 提交失败（网络 5xx、风控、页面改版）以前没人管，这一题就这么丢了
+            logger.warning(f"章节测验/作业未完成, 已记入下一轮: {job_id}")
+            if point is not None:
+                _add_pending(course, point, job)
+        elif point is not None:
+            _drop_pending(course, point, job)
     # 阅读任务
     elif job["type"] == "read":
         _mark_work(stats)
         logger.trace(f"识别到阅读任务, 任务章节: {course['title']}")
-        chaoxing.strdy_read(course, job, job_info)
+        _result = chaoxing.strdy_read(course, job, job_info)
+        if chaoxing.StudyResult.is_failure(_result):
+            logger.warning(
+                "阅读任务未完成（超星 readv2 接口有时直接回「无效的请求参数」），"
+                f"需要手动点开读一下: {job.get('title', '')[:30]}"
+            )
+            if point is not None:
+                _add_pending(course, point, job)
+        elif point is not None:
+            _drop_pending(course, point, job)
 
 
 def process_chapter(chaoxing, course, point, RB, notopen_action, speed, auto_skip_notopen=False,
