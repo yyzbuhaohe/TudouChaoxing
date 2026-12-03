@@ -586,12 +586,20 @@ def process_job(chaoxing, course, job, job_info, speed, solve_only=False, point=
         )
         # 这里原来会「换会话后把同一个视频从头再播一遍」，而 cookie 活着时
         # refresh_session() 什么都没换（study_video 每次自己建 session），纯空转；
-        # 再叠上后面的 Audio 兜底，一个视频能被完整播 3 遍。
-        # 现在只保留一次「可能其实是音频」的类型兜底：最多播 2 遍。
-        if chaoxing.StudyResult.is_failure(video_result) and video_result != chaoxing.StudyResult.FORBIDDEN:
-            logger.warning("当前任务可能不是视频任务, 尝试按音频解码一次: %s" % job.get("name", "")[:40])
-            video_result = chaoxing.study_video(
+        # 再叠上后面的 Audio 兜底，一个任务点能被完整播 3 遍。
+        #
+        # 注意：音频任务第一次按 Video 播，服务端会回 403 —— 和真风控同一个返回值，
+        # 所以**不能**因为 403 就跳过音频兜底，否则所有 mp3 任务全部失败。
+        # 折中：最多两遍（Video → Audio），两遍都不成才判风控。
+        if chaoxing.StudyResult.is_failure(video_result):
+            logger.warning("按视频播放未成功，尝试按音频再播一遍: %s" % job.get("name", "")[:40])
+            _audio_result = chaoxing.study_video(
                 course, job, job_info, _speed=speed, _type="Audio")
+            if not chaoxing.StudyResult.is_failure(_audio_result):
+                video_result = _audio_result
+            elif _audio_result == chaoxing.StudyResult.FORBIDDEN:
+                # 两遍都是 403：这才是真的风控
+                video_result = _audio_result
         if chaoxing.StudyResult.is_failure(video_result):
             # 视频上报反复被拒（403）几乎都是风控，继续一个个试只会让风控更严
             if video_result == chaoxing.StudyResult.FORBIDDEN:

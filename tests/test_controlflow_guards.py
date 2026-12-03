@@ -248,3 +248,28 @@ def test_stale_cookie_falls_back_to_password_login(monkeypatch):
     assert calls["lists"] == 2               # 登录后又拉了一次列表
     assert seen["tasks"] == ["111"]          # 正常走到巡检流程
 
+
+def test_audio_task_survives_video_403(monkeypatch):
+    """音频任务按 Video 播会被 403 拒（超星不告诉类型），必须还能退回 Audio 播成功。
+
+    这条是回归审计之后我自己引入的：一度改成「403 就跳过音频兜底」，
+    结果所有 mp3 任务都会判成风控、整章冷却。
+    """
+    calls = []
+
+    class _Cx:
+        StudyResult = Chaoxing.StudyResult
+
+        def study_video(self, course, job, job_info, _speed=1, _type="Video"):
+            calls.append(_type)
+            if _type == "Video":
+                return self.StudyResult.FORBIDDEN
+            return self.StudyResult.SUCCESS
+
+    course = {"courseId": "1", "clazzId": "2", "cpi": "3", "title": "课"}
+    job = {"type": "video", "jobid": "job-audio", "name": "a.mp3"}
+    main_module._VIDEO_FORBIDDEN.clear()
+    main_module.process_job(_Cx(), course, job, {}, 1.0)
+    assert calls == ["Video", "Audio"]        # 两遍，不是三遍
+    assert main_module._VIDEO_FORBIDDEN == {}  # 没被当成风控
+
