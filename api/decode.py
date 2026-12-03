@@ -460,6 +460,24 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
         question = _process_question(div_tag, font_decoder)
         if question:
             questions.append(question)
+
+    # 同一页出现重复 qid 时必须去重：提交体是 answer{id}/answertype{id} 这种键值对，
+    # 重复 id 会让后一题的答案整对覆盖前一题 —— 答案静默串位，接口照样回 status:true。
+    # （实测：把两题的 data 都写成 8001，第一题的答案凭空消失，覆盖率仍报 100%）
+    if questions:
+        _seen, _uniq, _dups = set(), [], []
+        for q in questions:
+            if q["id"] in _seen:
+                _dups.append(q["id"])
+                continue
+            _seen.add(q["id"])
+            _uniq.append(q)
+        if _dups:
+            logger.warning(
+                "同一页出现重复题号 %s，已丢弃重复项（否则答案会串位），"
+                "本题请人工核对一下" % ", ".join(sorted(set(_dups)))
+            )
+        questions = _uniq
     
     # 更新表单数据
     form_data["questions"] = questions

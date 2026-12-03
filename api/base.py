@@ -762,6 +762,43 @@ class Chaoxing:
         # 简答题与未知题型: 直接使用答案, 做长度保护
         return answer.strip()[:2000]
 
+    @staticmethod
+    def _option_text(option: str) -> str:
+        """去掉选项前面的 "A " / "B." / "C、" 这种字母标号，只留正文"""
+        return re.sub(r"^s*[A-Za-z][s.、,，:：)）]*", "", str(option or "")).strip()
+
+    @classmethod
+    def _best_option_index(cls, fragment: str, options: list) -> Optional[int]:
+        """从一堆选项里找出最匹配的那一个，返回下标；找不到返回 None。
+
+        为什么需要"最匹配"而不是"第一个子序列匹配"：
+        旧实现用 is_subsequence 逐个试，"苹果" 会同时命中 "苹果" 和 "苹果汁"，
+        于是多选题提交成 "ABC"、"AACC" 这种废答案，接口还回 status:true。
+        """
+        frag = str(fragment or "").strip()
+        if not frag or not options:
+            return None
+        texts = [cls._option_text(o) for o in options]
+
+        # 1) 完全一致最可靠
+        for i, t in enumerate(texts):
+            if t and t == frag:
+                return i
+        # 2) 互相包含：选长度差最小的（= 最贴切、最具体的那个）
+        candidates = []
+        for i, t in enumerate(texts):
+            if t and (frag in t or t in frag):
+                candidates.append((abs(len(t) - len(frag)), len(t), i))
+        if candidates:
+            candidates.sort()
+            return candidates[0][2]
+        # 3) 兜底：子序列匹配，取最短的选项（最少误伤）
+        candidates = [(len(t), i) for i, t in enumerate(texts) if t and is_subsequence(frag, t)]
+        if candidates:
+            candidates.sort()
+            return candidates[0][1]
+        return None
+
     def _map_legacy_answer(self, q: dict, res, *, context: str = "") -> str:
         """
         旧搜题路径的题型映射: 把题库返回的文本答案对到题目选项上
@@ -775,12 +812,18 @@ class Chaoxing:
             options_list = multi_cut(q.get("options", ""), context)
             res_list = multi_cut(res, context)
             if res_list is not None and options_list is not None:
+                picked = []
                 for _a in clean_res(res_list):
-                    for o in options_list:
-                        if is_subsequence(_a, o):
-                            answer += o[:1]
-                # 对答案进行排序, 否则会提交失败
-                answer = "".join(sorted(answer))
+                    idx = self._best_option_index(_a, options_list)
+                    if idx is not None:
+                        picked.append(options_list[idx][:1].upper())
+                # 去重 + 排序：超星要求答案有序；不去重会出现 "AACC"（同一项被匹配两次）
+                answer = "".join(sorted(set(picked)))
+                if len(answer) > len(options_list):
+                    logger.warning(
+                        "多选题匹配出的选项比选项总数还多，已丢弃本次匹配 -> %s" % answer
+                    )
+                    answer = ""
             # 若分割失败则落到调用方的随机兜底
         elif q_type == "single":
             # 单选也进行切割, 主要是防止返回的答案有异常字符
@@ -788,10 +831,9 @@ class Chaoxing:
             if options_list is not None:
                 t_res = clean_res(res)
                 if t_res:
-                    for o in options_list:
-                        if is_subsequence(t_res[0], o):
-                            answer = o[:1]
-                            break
+                    idx = self._best_option_index(t_res[0], options_list)
+                    if idx is not None:
+                        answer = options_list[idx][:1].upper()
         elif q_type == "judgement":
             answer = "true" if self.tiku.judgement_select(res) else "false"
         elif q_type == "completion":
@@ -1037,26 +1079,57 @@ class Chaoxing:
         # 提交模式才全写(反正不写也是错)
         answered_sources = ("cover", "llm", "llm_low", "tiku")
         keep_sources = answered_sources if questions["pyFlag"] != "1" else ("cover", "llm", "tiku")
+        # 取值一律走 .get()：页面改版或解析异常导致 answerField 少一个键时，
+        # 以前直接下标 → KeyError → 一路抛到 main 的兜底 → 整门课中断。
+        # 现在只是这一题按"没答"提交，章节继续跑。
+        _missing = 0
         if questions["pyFlag"] == "1":
             for q in questions["questions"]:
                 _answer_source = q.get(f'answerSource{q["id"]}', "")
+                _field = q.get("answerField") or {}
+                _answer_key = f'answer{q["id"]}'
+                _type_key = f'answertype{q["id"]}'
+                if _answer_key not in _field or _type_key not in _field:
+                    _missing += 1
                 questions.update(
                     {
-                        f'answer{q["id"]}':
-                            q["answerField"][f'answer{q["id"]}'] if _answer_source in keep_sources else '',
-                        f'answertype{q["id"]}': q["answerField"][f'answertype{q["id"]}'],
+                        _answer_key:
+                            _field.get(_answer_key, "") if _answer_source in keep_sources else '',
+                        _type_key: _field.get(_type_key, ""),
                     }
                 )
         else:
             for q in questions["questions"]:
+                _field = q.get("answerField") or {}
+                _answer_key = f'answer{q["id"]}'
+                _type_key = f'answertype{q["id"]}'
+                if _answer_key not in _field or _type_key not in _field:
+                    _missing += 1
                 questions.update(
                     {
-                        f'answer{q["id"]}': q["answerField"][f'answer{q["id"]}'],
-                        f'answertype{q["id"]}': q["answerField"][f'answertype{q["id"]}'],
+                        _answer_key: _field.get(_answer_key, ""),
+                        _type_key: _field.get(_type_key, ""),
                     }
                 )
+        if _missing:
+            logger.warning(
+                "有 %d 题的答案字段不完整（页面改版或解析异常），这些题按未作答提交"
+                % _missing
+            )
 
         del questions["questions"]
+
+        # 题型码为空 = 页面的 div.TiMu 上没有 data 属性（改版/异常）。
+        # 这种提交出去超星多半按错题型记分，答了也白答，至少让日志说清楚。
+        _empty_type = sum(
+            1 for _k, _v in questions.items()
+            if _k.startswith("answertype") and not str(_v or "").strip()
+        )
+        if _empty_type:
+            logger.warning(
+                "有 %d 题的题型码为空（页面 div.TiMu 缺 data 属性），超星可能按错题型记分，"
+                "建议人工看一眼这个测验" % _empty_type
+            )
 
         res = _session.post(
             "https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNew",
