@@ -202,3 +202,49 @@ def test_document_without_nodeid_returns_error_not_indexerror(monkeypatch):
     cx = Chaoxing(account=None)
     result = cx.study_document(COURSE, {"jobid": "doc-1", "jtoken": "t", "otherinfo": "junk"})
     assert result == Chaoxing.StudyResult.ERROR
+
+
+# ---------------------------------------------------------------- 6. cookie 失效自救
+
+
+def test_stale_cookie_falls_back_to_password_login(monkeypatch):
+    """cookie 被判 alive 但其实已经死了：读不到课程列表时应自动改用密码登录再试一次，
+    而不是直接让整轮失败（那样 cookie 一过期，云端就再也不跑了）。"""
+    calls = {"login": 0, "lists": 0}
+
+    class _Cx:
+        login_mode = "cookie"
+
+        def ensure_login(self):
+            return {"status": True, "msg": "复用 cookie"}
+
+        def get_course_list(self):
+            calls["lists"] += 1
+            if calls["lists"] == 1:
+                return []                      # 第一次：cookie 死了，读空
+            return [{"courseId": "111", "title": "课"}]
+
+        def login(self):
+            calls["login"] += 1
+            self.login_mode = "password"
+            return {"status": True, "msg": "ok"}
+
+    seen = {}
+
+    def _fake_scan(cx, tasks):
+        seen["tasks"] = [c["courseId"] for c in tasks]
+
+    monkeypatch.setattr(main_module, "init_chaoxing", lambda *a, **k: _Cx())
+    monkeypatch.setattr(main_module, "Notification", _NoopNotification)
+    monkeypatch.setattr(main_module, "scan_jobs", _fake_scan)
+    monkeypatch.setattr(
+        main_module, "init_config",
+        lambda: ({"username": "u", "password": "p", "course_list": ["111"],
+                  "scan_jobs": "true"}, {}, {}),
+    )
+
+    main_module.main()
+    assert calls["login"] == 1               # 自救了一次
+    assert calls["lists"] == 2               # 登录后又拉了一次列表
+    assert seen["tasks"] == ["111"]          # 正常走到巡检流程
+

@@ -1046,7 +1046,19 @@ def main():
 
         # 课程列表读空 = cookie 失效 / 课程页被风控换成空壳 / 页面改版。
         # 以前这里不管，filter_courses 返回空列表，最后照样打印「所有课程学习任务已完成」并推送成功通知，
-        # 整轮静默漏刷。现在直接按失败处理，让 Actions 标红、人能看见。
+        # 整轮静默漏刷。现在先自救一次（cookie 被判 alive 其实已经死了），再按失败处理。
+        if not all_course and getattr(chaoxing, "login_mode", None) == "cookie":
+            logger.warning(
+                "复用 cookie 却读不到课程列表 —— cookie 多半已经失效（探测判 alive 也可能误判）。"
+                "改用密码登录再试一次。"
+            )
+            _state = chaoxing.login()
+            chaoxing.login_mode = "password"
+            if _state.get("status"):
+                all_course = chaoxing.get_course_list()
+            else:
+                logger.error(f"密码登录也失败: {_state.get('msg')}")
+
         if not all_course:
             raise LoginError(
                 "课程列表是空的：多半是 cookie 失效或课程页被风控。"
