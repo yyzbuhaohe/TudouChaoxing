@@ -85,6 +85,37 @@ def init_session(isVideo: bool = False, isAudio: bool = False):
     return _session
 
 
+def _load_expired() -> set:
+    """读"已过期作业"名单。文件坏了就当空，不影响主流程。"""
+    try:
+        with open(gc.EXPIRED_PATH, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return set(data.keys()) if isinstance(data, dict) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _mark_expired(jobid: str, reason: str = "") -> None:
+    """记一个过期作业，避免每轮都白做一遍。"""
+    if not jobid:
+        return
+    data = {}
+    try:
+        with open(gc.EXPIRED_PATH, "r", encoding="utf-8") as fp:
+            loaded = json.load(fp)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        data = {}
+    data[jobid] = {"reason": reason[:80], "at": time.strftime("%Y-%m-%d %H:%M")}
+    try:
+        with open(gc.EXPIRED_PATH, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=1)
+        logger.warning(f"已把这个过期作业记进名单，下次不再重复答题: {jobid}")
+    except OSError:
+        pass
+
+
 def random_answer(q: dict) -> str:
     """
     按题型随机作答, 仅用于兜底
@@ -884,6 +915,11 @@ class Chaoxing:
         if str((_job or {}).get("jobid", "")).startswith("exam-"):
             logger.warning(f"考试任务点不处理, 已跳过 -> {_job.get('jobid')}")
             return self.StudyResult.SUCCESS
+        # 之前被超星判定"已过期"的作业不再重复做：复变函数那个 25 题的测验
+        # 每轮都被完整答一遍再被拒，每轮白烧 25 题的大模型调用
+        if str(_job.get("jobid", "")) in _load_expired():
+            logger.info(f"该作业已过期，跳过（不再重复答题）-> {_job.get('jobid')}")
+            return self.StudyResult.SUCCESS
         _ORIGIN_HTML_CONTENT = ""  # 保留原始网页源码, 排查题目解析问题时用
 
         def with_retry(max_retries=3, delay=1):
@@ -1053,7 +1089,11 @@ class Chaoxing:
             if res_json.get("status"):
                 logger.info(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题成功 -> {res_json["msg"]}')
             else:
-                logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res_json["msg"]}')
+                _msg = str(res_json.get("msg") or "")
+                logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {_msg}')
+                if "过期" in _msg or "截止" in _msg or "已结束" in _msg:
+                    # 记下来，下一轮别再答一遍
+                    _mark_expired(str(_job.get("jobid", "")), _msg)
                 return self.StudyResult.ERROR
         else:
             logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res.text}')

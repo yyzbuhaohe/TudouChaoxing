@@ -13,6 +13,8 @@ class GlobalConst:
         "Sec-Ch-Ua": '"Chromium";v="118", "Google Chrome";v="118", "Not=A?Brand";v="99"',
     }
     COOKIES_PATH = os.path.join(_BASE_DIR, "cookies.txt")
+    # 已经过期/截止的作业记在这里，别每轮都白做一遍（复变那个 25 题的测验就是这么被反复刷的）
+    EXPIRED_PATH = os.path.join(_BASE_DIR, "expired_works.json")
     VIDEO_HEADERS = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36",
         "Referer": "https://mooc1.chaoxing.com/ananas/modules/video/index.html?v=2023-1110-1610",

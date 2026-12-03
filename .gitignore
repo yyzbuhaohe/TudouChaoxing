@@ -166,6 +166,8 @@ run.log
 scan*.log
 final_scan.log
 retry_pending.json
+# 已过期的作业名单（跑出来的运行时文件，不进仓库）
+expired_works.json
 
 # 本地试跑用的临时配置（里面有真实账号，绝不进仓库）
 trial*.ini
@@ -175,3 +177,5 @@ trial*.ini
 
 # 云端部署工具记住的账号/Token（本机文件，绝不进仓库）
 cloud_setup.json
+scan_*.txt
+run_check.txt
