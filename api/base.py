@@ -6,6 +6,9 @@ import re
 import time
 from enum import Enum
 from hashlib import md5
+# 注意：Python 3.14 会延迟求值注解（PEP 649），所以漏 import typing 在本地不会炸；
+# 云端 Actions 是 3.10，import 时就抛 NameError: name 'Optional' is not defined。
+from typing import Optional
 
 import requests
 from requests.adapters import HTTPAdapter
