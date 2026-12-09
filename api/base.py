@@ -1015,7 +1015,14 @@ class Chaoxing:
                                 raise PermissionError("教师未创建完成该测验")
 
                             questions = decode_questions_info(_resp.text)
-                    
+
+                            if questions.get("unsupported_layout"):
+                                # 新版答题页：重试三次也一样，直接抛出去让上层记一条明细
+                                raise PermissionError(
+                                    "该测验是超星新版答题页（%s），本程序暂不支持，请手动完成"
+                                    % questions["unsupported_layout"]
+                                )
+
                             if _resp.status_code == 200 and questions.get("questions"):
                                 return (_resp, questions)
                     

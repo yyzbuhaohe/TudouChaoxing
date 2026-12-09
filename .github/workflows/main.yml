@@ -52,11 +52,10 @@ name: 土豆刷学习通 · 云端刷课
 
 on:
   # push 触发已关闭：每次 push 都跑满 6 小时太浪费，只保留定时 + 手动
-  # 2026-12-03 临时关闭：本机正在全速刷课，云端再开一轮就是两个会话同时活动，
-  # 风控分数叠加两边都死。本机跑完再放开（把下面两行 cron 取消注释即可）。
-  # schedule:
-  #   - cron: '0 17 * * *'   # 北京 01:00，视频轮
-  #   - cron: '0 23 * * *'   # 北京 07:00，测验轮
+  # 2026-12-09 恢复定时（12-03 曾临时关闭：本机全速刷课时两个会话同时活动会叠风控）
+  schedule:
+    - cron: '0 17 * * *'   # 北京 01:00，视频轮
+    - cron: '0 23 * * *'   # 北京 07:00，测验轮
   workflow_dispatch:
     inputs:
       run_mode:
@@ -242,9 +241,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: retry_pending.json
-          key: retry-pending-${{ github.run_id }}
+          # v2：本地那几轮试跑在 retry_pending.json 里留下了 fails>=3 的记录，
+          # 云端如果接着用同一条缓存的 restore-key，会一上来就把那些任务点当"连续失败"
+          # 直接跳过（GIVE_UP_AFTER）。换代 = 云端从干净的清单开始。
+          key: retry-pending-v2-${{ github.run_id }}
           restore-keys: |
-            retry-pending-
+            retry-pending-v2-
 
       - name: 7. 运行（巡检 / 刷课）
         run: |

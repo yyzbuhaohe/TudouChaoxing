@@ -449,7 +449,18 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     questions = []
     form_tag = soup.find("form")
     if form_tag is None:
-        logger.warning("题目页面未找到 form 节点, 无法解析题目, 返回空题目列表")
+        # 超星有一种新版答题页（.../work/selectWorkQuestionYiPiYue）：
+        # 题目 div 都在，但整页没有 form、input 也没有 name 属性，提交走的是另一套前端。
+        # 这种页面本程序解析不了，明说一句比"未找到 form 节点"有用，
+        # 上层看到 unsupported_layout 就不再白白重试三次。
+        if soup.find_all("div", class_="singleQuesId"):
+            logger.warning(
+                "这个测验是超星的新版答题页（有题目、没有 form），本程序暂不支持，"
+                "需要你在浏览器里手动做一下"
+            )
+            form_data["unsupported_layout"] = "selectWorkQuestionYiPiYue"
+        else:
+            logger.warning("题目页面未找到 form 节点, 无法解析题目, 返回空题目列表")
         question_tags = []
     else:
         question_tags = form_tag.find_all("div", class_="singleQuesId")
