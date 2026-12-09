@@ -237,10 +237,14 @@ jobs:
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 6.5 恢复重试清单（跨运行保留）
+      - name: 6.5 恢复重试清单与过期作业名单（跨运行保留）
         uses: actions/cache@v4
         with:
-          path: retry_pending.json
+          # expired_works.json 也要留住：不然每轮都会把"已过期"的作业重新完整答一遍
+          # （复变那个 25 题测验就是这么白烧的），而且跑完就随 runner 销毁。
+          path: |
+            retry_pending.json
+            expired_works.json
           # v2：本地那几轮试跑在 retry_pending.json 里留下了 fails>=3 的记录，
           # 云端如果接着用同一条缓存的 restore-key，会一上来就把那些任务点当"连续失败"
           # 直接跳过（GIVE_UP_AFTER）。换代 = 云端从干净的清单开始。
