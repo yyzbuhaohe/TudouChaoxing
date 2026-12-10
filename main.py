@@ -486,6 +486,29 @@ def _add_pending(course: dict, point: dict, job: dict) -> None:
     logger.warning(f"已记入重试清单(下一轮优先): {point.get('title', '')} / {job.get('name', '')[:40]}")
 
 
+def _softblock_key(course: dict, point: dict) -> str:
+    return "%s:%s" % (course.get("courseId", ""), point.get("id", ""))
+
+
+def _softblock_count(course: dict, point: dict) -> int:
+    data = _load_pending()
+    return int((data.get("_softblock") or {}).get(_softblock_key(course, point), 0) or 0)
+
+
+def _mark_softblock(course: dict, point: dict) -> int:
+    """记一次"这章又空卡片了"，返回累计轮数。
+
+    软风控不吃任务点级的失败计数（没有具体 job），所以以前每轮都在这章白等
+    6+16 分钟。实测 7.1 仿真实验 每轮吃掉 22 分钟，就是单轮 150 分钟预算的 15%。
+    """
+    data = _load_pending()
+    marks = data.setdefault("_softblock", {})
+    key = _softblock_key(course, point)
+    marks[key] = int(marks.get(key, 0) or 0) + 1
+    _save_pending(data)
+    return marks[key]
+
+
 def _pending_fails(course: dict, point, job: dict) -> int:
     """这个任务点已经连续失败过几轮了。"""
     if point is None:
@@ -840,6 +863,18 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
             anti_spider_hits += 1
             anti_spider_total += 1
 
+            # 这一章上一轮也空卡片？那就不值得再等 6+16 分钟，一次探不通就走
+            _hist = _softblock_count(course, point)
+            if _hist >= 2 and anti_spider_hits >= 1:
+                logger.error(
+                    "该章已连续 %d 轮返回空卡片（软风控），本轮只探一次就跳过：%s"
+                    % (_hist, str(point.get("title", ""))[:26])
+                )
+                anti_spider_hits = 0
+                _count_work()
+                __point_index += 1
+                continue
+
             if anti_spider_hits > 2:
                 # 这一章连撞 3 次（已等 5+15=20 分钟），基本可以确定是这章的问题，跳过
                 logger.error(
@@ -847,6 +882,11 @@ def process_course(chaoxing, course, notopen_action, speed, solve_only=False, ma
                     % (anti_spider_hits, str(point.get("title", ""))[:26])
                 )
                 anti_spider_hits = 0
+                _n = _mark_softblock(course, point)
+                if _n >= 2:
+                    logger.error(
+                        "下一轮起该章只探一次就跳过（已连续 %d 轮空卡片）" % _n
+                    )
                 _count_work()
                 if anti_spider_total >= 6:
                     logger.error(
