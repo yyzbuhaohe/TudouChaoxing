@@ -382,14 +382,23 @@ def _process_read_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def _process_video_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """处理视频类型任务"""
     try:
+        prop = card.get("property") or {}
+        # jobid 有两个来源：顶层 jobid（物理/英语那边是这样），
+        # 或者 property._jobid（模电那门课顶层是 null，只有这个）。
+        # 只取顶层的话，模电整门课的 jobid 都是空串 → 上报 URL 里 jobid= 空
+        # → 超星一律回 403，看起来像"风控"，实际是参数不全。
+        jobid = card.get("jobid") or prop.get("_jobid") or ""
+        # 已经看过的进度（毫秒）。带着它上报能省掉重复播放的时间。
+        play_ms = card.get("playTime")
         return {
             "type": "video",
-            "jobid": card.get("jobid", ""),
-            "name": card.get("property", {}).get("name", ""),
+            "jobid": jobid,
+            "name": prop.get("name", ""),
             "otherinfo": card.get("otherInfo", ""),
             "mid": card["mid"],  # 必须字段，如果不存在会抛出异常
-            "objectid": card.get("objectId", ""),
-            "aid": card.get("aid", "")
+            "objectid": card.get("objectId") or prop.get("objectid", ""),
+            "aid": card.get("aid", ""),
+            "playTime": int(play_ms / 1000) if isinstance(play_ms, (int, float)) and play_ms else 0,
         }
     except KeyError:
         logger.warning("出现转码失败视频，已跳过...")

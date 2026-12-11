@@ -653,7 +653,18 @@ class Chaoxing:
                 return self.StudyResult.ERROR
             _isPassed = False
             _isFinished = False
-            _playingTime = 0
+            # 从"服务端已经记录过的进度"续播，不要每次从 0 重来。
+            # 模电那门课的卡片里带 playTime=698000（698/717 秒），
+            # 从 0 开始等于把已经看过的 11 分钟再放一遍，而且更容易被判"进度跳跃"。
+            _start = int(_job.get("playTime") or 0)
+            _duration_i = int(_duration)
+            if 0 < _start < _duration_i:
+                _playingTime = _start
+                logger.info(
+                    f"续播: {_job.get('name', '')[:40]} 从 {_start}/{_duration_i} 秒继续"
+                )
+            else:
+                _playingTime = 0
             logger.info(f"开始任务: {_job['name']}, 总时长: {_duration}秒")
             state = 200
             _tail_fail = 0
