@@ -119,6 +119,48 @@ def _mark_expired(jobid: str, reason: str = "") -> None:
         pass
 
 
+_SUBMITTED_TTL = 30 * 24 * 3600  # 30 天。超星打回重做的作业一般不会超过这个期限
+
+
+def _load_submitted() -> dict:
+    """读"已提交作业"名单：{jobid: timestamp}。文件坏了就当空。"""
+    try:
+        with open(gc.SUBMITTED_PATH, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k, v in data.items():
+        ts = v.get("ts") if isinstance(v, dict) else v
+        try:
+            out[str(k)] = float(ts)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _mark_submitted(jobid: str) -> None:
+    """记一个已提交的作业。"""
+    if not jobid:
+        return
+    data = {}
+    try:
+        with open(gc.SUBMITTED_PATH, "r", encoding="utf-8") as fp:
+            loaded = json.load(fp)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        data = {}
+    data[jobid] = {"ts": time.time(), "at": time.strftime("%Y-%m-%d %H:%M")}
+    try:
+        with open(gc.SUBMITTED_PATH, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
 def random_answer(q: dict) -> str:
     """
     按题型随机作答, 仅用于兜底
@@ -1038,6 +1080,13 @@ class Chaoxing:
         if str(_job.get("jobid", "")) in _load_expired():
             logger.info(f"该作业已过期，跳过（不再重复答题）-> {_job.get('jobid')}")
             return self.StudyResult.SUCCESS
+        # 已经交过的卷别再答一遍：超星提交成功后任务点还挂在待办上，
+        # 不挡一下每轮都会重答同一份（白烧 token，还可能覆盖掉原来的答案）
+        _submitted = _load_submitted()
+        _sub_ts = _submitted.get(str(_job.get("jobid", "")))
+        if _sub_ts and (time.time() - _sub_ts) < _SUBMITTED_TTL:
+            logger.info(f"该测验已提交过，跳过重复作答 -> {_job.get('jobid')}")
+            return self.StudyResult.SUCCESS
         _ORIGIN_HTML_CONTENT = ""  # 保留原始网页源码, 排查题目解析问题时用
 
         def with_retry(max_retries=3, delay=1):
@@ -1244,6 +1293,9 @@ class Chaoxing:
                 return self.StudyResult.ERROR
             if res_json.get("status"):
                 logger.info(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题成功 -> {res_json["msg"]}')
+                if questions["pyFlag"] == "":
+                    # 只有真提交才记；"保存草稿"下次还得重做
+                    _mark_submitted(str(_job.get("jobid", "")))
             else:
                 _msg = str(res_json.get("msg") or "")
                 logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {_msg}')

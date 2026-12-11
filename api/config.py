@@ -15,6 +15,10 @@ class GlobalConst:
     COOKIES_PATH = os.path.join(_BASE_DIR, "cookies.txt")
     # 已经过期/截止的作业记在这里，别每轮都白做一遍（复变那个 25 题的测验就是这么被反复刷的）
     EXPIRED_PATH = os.path.join(_BASE_DIR, "expired_works.json")
+    # 已经提交成功的作业记在这里。超星提交完并不会马上把任务点标成"已完成"，
+    # 章节列表里它还挂在待办上，下一轮就会把同一份卷重答一遍（白烧 token，
+    # 还可能用新答案覆盖旧答案）。记一份名单挡住重复提交。
+    SUBMITTED_PATH = os.path.join(_BASE_DIR, "submitted_works.json")
     VIDEO_HEADERS = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36",
         "Referer": "https://mooc1.chaoxing.com/ananas/modules/video/index.html?v=2023-1110-1610",
