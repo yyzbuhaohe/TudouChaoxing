@@ -1047,6 +1047,14 @@ class Chaoxing:
             logger.info(f'{q["title"]} 填写答案为 {answer}')
         solved = total - sources["random"]
         coverage = (solved / total * 100) if total else 0.0
+        if total and sources["random"] == total:
+            # 一整套题全随机，等于题库整条链路没通。覆盖率 0% 会把交卷闸门关上，
+            # 但这件事必须吵一声，否则只能从"覆盖率 0%"这一行自己猜原因。
+            logger.warning(
+                "这一整套题全部走了随机兜底（大模型 %s 题、题库 %s 题都失败）："
+                "检查 config.ini [tiku] 的 key / 额度 / endpoint 与网络"
+                % (sources["llm"] + sources["llm_low"], sources["tiku"])
+            )
         stats = {
             "total": total,
             "solved": solved,
@@ -1062,8 +1070,25 @@ class Chaoxing:
         )
         return stats
 
+    def _tiku_ready(self) -> bool:
+        """题库是不是真能答题。
+
+        以前这里只看 DISABLE 标志，于是"拿到了 tiku 对象、但 provider 从没初始化过"
+        这种形态会一路放行：每题都落到随机兜底，日志里满屏"从None获取答案失败"，
+        然后整套卷全是随机答案（虽然覆盖率 0% 挡住不交卷，但草稿里已经存满了垃圾）。
+        基类 Tiku 只是接口壳（name 为空、_query 是 pass），拿它答题等于全随机。
+        """
+        tiku = self.tiku
+        if not tiku:
+            return False
+        if getattr(tiku, "DISABLE", False):
+            return False
+        if not getattr(tiku, "name", None):
+            return False
+        return True
+
     def study_work(self, _course, _job, _job_info) -> StudyResult:
-        if not self.tiku or getattr(self.tiku, "DISABLE", False):
+        if not self._tiku_ready():
             # 题库没启用（没填 key / provider 写错 / [tiku] 段缺失）时这里以前静默返回成功：
             # 测验一个都没做，却记成"做了"，还会占掉 --max-chapters 的名额。
             logger.warning(

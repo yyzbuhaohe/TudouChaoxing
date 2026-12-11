@@ -55,6 +55,9 @@ class _Tiku:
     DISABLE = False
     SUBMIT = True
     COVER_RATE = 0.8
+    # 真 provider 都有名字；_tiku_ready() 用 name 判"题库到底初始化了没"，
+    # 空 name 会被当成接口壳直接跳过测验。
+    name = "测试题库"
 
     def get_submit_params(self):
         return ""
