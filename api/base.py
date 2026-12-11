@@ -233,6 +233,10 @@ class Chaoxing:
         def is_failure(result):
             return result != Chaoxing.StudyResult.SUCCESS
 
+    # cards 页面版本号，从新到旧依次尝试。新版按 num 分页、能看见章节测验；
+    # 旧版一次性返回全量、但会把 workid 任务点渲染成空 attachments。
+    _CARDS_VERSIONS = ("2025-0424-1038-4", "20160407-3")
+
     def __init__(self, account: Account = None, tiku: Tiku = None,**kwargs):
         self.account = account
         self.cipher = AESCipher()
@@ -454,37 +458,59 @@ class Chaoxing:
         job_info = {}
         passed_jobs = []
         valid_seen = False
-        for _possible_num in [
-            "0",
-            "1",
-            "2",
-            "3",
-            "4",
-            "5",
-            "6",
-        ]:  # 学习界面任务卡片数, 很少有3个的, 但是对于章节解锁任务点少一个都不行, 可以从API /mooc-ans/mycourse/studentstudyAjax获取值, 或者干脆直接加, 但二者都会造成额外的请求
-            _url = f"https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?clazzid={_clazzid}&courseid={_courseid}&knowledgeid={_knowledgeid}&num={_possible_num}&ut=s&cpi={_cpi}&v=20160407-3&mooc2=1"
-            logger.trace("开始读取章节所有任务点...")
-            _resp = _session.get(_url)
-            if self._looks_blocked(_resp):
-                raise AntiSpiderError("任务点页面被风控拦截，需要输入图形验证码")
-            _job_list, _job_info = decode_course_card(_resp.text, include_passed=include_passed)
-            if _job_info.get("invalid", False):
-                # 这一页不是正常的任务点页，换下一个 num 再试，不能因此判定"这章没任务"
-                continue
-            valid_seen = True
-            if _job_info.get("notOpen", False):
-                # 直接返回, 节省一次请求
-                logger.info("该章节未开放")
-                return [], _job_info
-            job_list += _job_list
-            passed_jobs.extend(_job_info.pop("passed_jobs", []) or [])
-            job_info.update(_job_info)
-            # 已知这章有几个任务点，凑够就不用再打后面的 num —— 少发请求 = 少触发风控
-            if job_count and len(job_list) + len(passed_jobs) >= job_count:
+        # 版本号决定 cards 页面走哪套渲染：
+        #   v=20160407-3       —— 老播放器，一次性把本章所有卡片塞进同一个 mArg。
+        #                         对"章节测验"型任务点（课前测验）会吐出 attachments:[]，
+        #                         也就是整章的测验点全看不见（模电 33 章 0 个测验的来源）。
+        #   v=2025-0424-1038-4 —— 新播放器，按 num 分页，每个 num 只给第 num 个任务点。
+        #                         模电 2.1 章实测 num=3 才吐出 type=workid 的课前测验。
+        # 所以先用新版本按 num 扫全，量不够再用老版本兜底（老课程一次就够，行为不变）。
+        for _v in self._CARDS_VERSIONS:
+            _ver_valid = False   # 这个版本能不能用（拿到过 mArg）
+            _ver_done = False    # 这个版本是否已经扫到 num 越界（说明全拿完了）
+            for _possible_num in [
+                "0",
+                "1",
+                "2",
+                "3",
+                "4",
+                "5",
+                "6",
+            ]:  # 学习界面任务卡片数, 很少有3个的, 但是对于章节解锁任务点少一个都不行
+                _url = (
+                    f"https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?clazzid={_clazzid}"
+                    f"&courseid={_courseid}&knowledgeid={_knowledgeid}&num={_possible_num}"
+                    f"&ut=s&cpi={_cpi}&v={_v}&mooc2=1&isMicroCourse=false&editorPreview=0&crossId="
+                )
+                logger.trace("开始读取章节所有任务点...")
+                _resp = _session.get(_url)
+                if self._looks_blocked(_resp):
+                    raise AntiSpiderError("任务点页面被风控拦截，需要输入图形验证码")
+                _job_list, _job_info = decode_course_card(_resp.text, include_passed=include_passed)
+                if _job_info.get("invalid", False):
+                    # 这个 num 越界了（页面已经没有 mArg），本版本到此为止
+                    _ver_done = True
+                    break
+                valid_seen = True
+                _ver_valid = True
+                if _job_info.get("notOpen", False):
+                    # 直接返回, 节省一次请求
+                    logger.info("该章节未开放")
+                    return [], _job_info
+                job_list += _job_list
+                passed_jobs.extend(_job_info.pop("passed_jobs", []) or [])
+                job_info.update(_job_info)
+                # 已知这章还差几个任务点，待办凑够就不用再打后面的 num —— 少发请求 = 少触发风控。
+                # 注意只能算"待办"，不能把 passed 也算进来：已看完的视频会全部落进 passed，
+                # 一算进去就提前 break，后面 num 上挂着的章节测验（课前测验）永远扫不到。
+                if job_count and len(job_list) >= job_count:
+                    break
+            if job_count and len(job_list) >= job_count:
                 break
-            # if _job_list and len(_job_list) != 0:
-            #     break
+            if _ver_done and _ver_valid:
+                # 新版已经按 num 扫到底了，任务点拿全了，不必再用老版本打 7 次
+                break
+            # 这个版本压根没吐出 mArg（页面结构不认），换下一个版本
         # logger.trace(f"原始任务点列表内容:\n{_resp.text}")
         if not valid_seen:
             return [], {"invalid": True}
