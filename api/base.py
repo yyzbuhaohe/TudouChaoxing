@@ -555,6 +555,8 @@ class Chaoxing:
             # 这个版本压根没吐出 mArg（页面结构不认），换下一个版本
         # logger.trace(f"原始任务点列表内容:\n{_resp.text}")
         if not valid_seen:
+            # 所有版本、所有 num 都没吐出 mArg —— 这才是真的异常页（登录态/风控/改版）
+            logger.warning("任务点页面始终缺少 mArg（所有版本都读不出），本章判定为异常页面")
             return [], {"invalid": True}
         # 阅读任务提交要 knowledgeid，这里一并带出去
         job_info.setdefault("knowledgeid", _knowledgeid)

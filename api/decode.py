@@ -200,7 +200,9 @@ def decode_course_card(
     if not temp:
         # 没有 mArg 说明这个页面不是正常的任务点页（登录态抖动、风控、空白页都会这样）。
         # 绝不能当成"这章没有任务"——那会让整章被静默跳过，显示成"已完成"。
-        logger.warning("任务点页面缺少 mArg，判定为异常页面")
+        # 这里是 debug：新版 cards 按 num 分页，扫到 num 越界时页面本来就没有 mArg，
+        # 那是正常的收尾动作。真正"整章一个 num 都读不出来"由上层汇总后告警。
+        logger.debug("任务点页面缺少 mArg，判定为异常页面")
         return [], {"invalid": True}
         
     # 解析JSON数据（页面被截断/编码错乱时会解析失败，不能让它抛穿整章）
