@@ -422,14 +422,27 @@ def _process_document_task(card: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _process_work_task(card: Dict[str, Any]) -> Dict[str, Any]:
-    """处理作业类型任务"""
+    """处理作业类型任务。
+
+    踩过的坑（和视频卡片一模一样）：新版 cards 里有一部分测验卡片的 jobid 不在
+    顶层，只写在 property._jobid / property.workid 里。以前只读 card["jobid"]，
+    拿到的就是空串 —— 提交时 URL 里 workid 为空，成绩永远出不来。
+    模电 10.2 第26讲「课前预习测验2」就是这么一直显示"没有成绩"的。
+    """
+    prop = card.get("property") or {}
+    jobid = card.get("jobid") or prop.get("_jobid") or ""
+    if not jobid:
+        wid = str(prop.get("workid") or "").strip()
+        if wid:
+            jobid = wid if wid.startswith("work-") else "work-" + wid
     return {
         "type": "workid",
-        "jobid": card.get("jobid", ""),
+        "jobid": jobid,
         "otherinfo": card.get("otherInfo", ""),
         "mid": card.get("mid", ""),
         "enc": card.get("enc", ""),
-        "aid": card.get("aid", "")
+        "aid": card.get("aid", ""),
+        "title": prop.get("title", ""),
     }
 
 
