@@ -161,6 +161,37 @@ def _mark_submitted(jobid: str) -> None:
         pass
 
 
+def _load_no_retake() -> set:
+    """读"交过就不许再做"的作业名单。"""
+    try:
+        with open(gc.NO_RETAKE_PATH, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return set(data.keys()) if isinstance(data, dict) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _mark_no_retake(jobid: str, reason: str = "") -> None:
+    """记一个"超星不让重做"的作业，下一轮别再拿它打 3 次空转。"""
+    if not jobid:
+        return
+    data = {}
+    try:
+        with open(gc.NO_RETAKE_PATH, "r", encoding="utf-8") as fp:
+            loaded = json.load(fp)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        data = {}
+    data[jobid] = {"reason": reason[:80], "at": time.strftime("%Y-%m-%d %H:%M")}
+    try:
+        with open(gc.NO_RETAKE_PATH, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=1)
+        logger.warning("这个测验交过就不许再做（超星只让作答一次），已记名单: %s" % jobid)
+    except OSError:
+        pass
+
+
 def random_answer(q: dict) -> str:
     """
     按题型随机作答, 仅用于兜底
@@ -542,13 +573,11 @@ class Chaoxing:
                 job_list += _job_list
                 passed_jobs.extend(_job_info.pop("passed_jobs", []) or [])
                 job_info.update(_job_info)
-                # 已知这章还差几个任务点，待办凑够就不用再打后面的 num —— 少发请求 = 少触发风控。
-                # 注意只能算"待办"，不能把 passed 也算进来：已看完的视频会全部落进 passed，
-                # 一算进去就提前 break，后面 num 上挂着的章节测验（课前测验）永远扫不到。
-                if job_count and len(job_list) >= job_count:
-                    break
-            if job_count and len(job_list) >= job_count:
-                break
+                # 这里以前有个"待办凑够 job_count 就 break"的优化，省请求但会漏任务点：
+                # 新版 cards 是 num 分页，视频和测验分布在不同 num 上；一章里有 3 个视频
+                # 加 1 个测验时，扫到第 3 个视频就满足 job_count=3 直接 break，测验压根没扫到
+                # （模电 8.2/9.1/10.x/11.1 那 9 个章就是这么漏的：视频刷完了，测验一个没做）。
+                # 现在只以"num 越界"为终止条件，宁可每章多打两三次请求。
             if _ver_done and _ver_valid:
                 # 新版已经按 num 扫到底了，任务点拿全了，不必再用老版本打 7 次
                 break
@@ -1114,6 +1143,9 @@ class Chaoxing:
         if _sub_ts and (time.time() - _sub_ts) < _SUBMITTED_TTL:
             logger.info(f"该测验已提交过，跳过重复作答 -> {_job.get('jobid')}")
             return self.StudyResult.SUCCESS
+        if str(_job.get("jobid", "")) in _load_no_retake():
+            logger.info(f"该测验超星只让作答一次，已交过，不再重试 -> {_job.get('jobid')}")
+            return self.StudyResult.SUCCESS
         _ORIGIN_HTML_CONTENT = ""  # 保留原始网页源码, 排查题目解析问题时用
 
         def with_retry(max_retries=3, delay=1):
@@ -1138,6 +1170,17 @@ class Chaoxing:
                                     "该测验是超星新版答题页（%s），本程序暂不支持，请手动完成"
                                     % questions["unsupported_layout"]
                                 )
+
+                            if _resp.status_code == 200 and not questions.get("questions"):
+                                # 200 但一个题目节点都没有 —— 典型是交过之后再打开，
+                                # 页面变成"查看已批阅作业"。超星默认一份测验只让作答一次，
+                                # 这时再怎么重试也不会变回答题页，直接记名单收工。
+                                if "已批阅" in _resp.text or "已完成" in _resp.text:
+                                    _mark_no_retake(
+                                        str(_job.get("jobid", "")),
+                                        "已批阅页无题目节点，超星不允许重做",
+                                    )
+                                    raise PermissionError("该测验已作答过，超星不允许重做")
 
                             if _resp.status_code == 200 and questions.get("questions"):
                                 return (_resp, questions)
@@ -1205,6 +1248,11 @@ class Chaoxing:
             final_resp, questions = fetch_response()
         except AntiSpiderError:
             raise  # 风控要上抛给主循环走冷却，不是"这次没答成"这么简单
+        except PermissionError as e:
+            # "不许重做" / "教师未创建完成" 这类是终局，不是失败。
+            # 返回 ERROR 会被记进 retry_pending，下一轮又拿同一个页面重试三次。
+            logger.info(f"这个测验做不了，跳过（已记名单，不再重试）: {e}")
+            return self.StudyResult.SUCCESS
         except Exception as e:
             logger.error(f"请求失败: {e}")
             return self.StudyResult.ERROR
