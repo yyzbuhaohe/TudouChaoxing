@@ -52,11 +52,10 @@ name: 土豆刷学习通 · 云端刷课
 
 on:
   # push 触发已关闭：每次 push 都跑满 6 小时太浪费，只保留定时 + 手动
-  # 2026-12-11 再次临时关闭：本机要通宵刷模电（51 章），云端同时跑会叠风控。
-  # 本机这轮跑完再把下面两行 cron 取消注释。
-  # schedule:
-  #   - cron: '0 17 * * *'   # 北京 01:00，视频轮
-  #   - cron: '0 23 * * *'   # 北京 07:00，测验轮
+  # 2026-12-14 重新打开：本机模电那轮已经跑完（12-12 02:22 结束），云端接回来。
+  schedule:
+    - cron: '0 17 * * *'   # 北京 01:00，视频轮
+    - cron: '0 23 * * *'   # 北京 07:00，测验轮
   workflow_dispatch:
     inputs:
       run_mode:
@@ -243,9 +242,14 @@ jobs:
         with:
           # expired_works.json 也要留住：不然每轮都会把"已过期"的作业重新完整答一遍
           # （复变那个 25 题测验就是这么白烧的），而且跑完就随 runner 销毁。
+          # submitted_works.json / no_retake_works.json 必须跨运行保留：
+          # 超星一份章节测验只让作答一次，云端要是不知道"这章已经交过"，
+          # 每轮都会把已批阅页重试三次，十几章下来白打上百个请求，还容易撞风控。
           path: |
             retry_pending.json
             expired_works.json
+            submitted_works.json
+            no_retake_works.json
           # v2：本地那几轮试跑在 retry_pending.json 里留下了 fails>=3 的记录，
           # 云端如果接着用同一条缓存的 restore-key，会一上来就把那些任务点当"连续失败"
           # 直接跳过（GIVE_UP_AFTER）。换代 = 云端从干净的清单开始。
