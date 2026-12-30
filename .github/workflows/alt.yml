@@ -1,0 +1,196 @@
+name: 土豆刷学习通 · 云端刷课（第二账号）
+
+# ============================================================
+# 第二个学习通账号的云端刷课（跟 main.yml 完全独立，互不干扰）
+#   Secrets:
+#     CHX2_USER     手机号
+#     CHX2_PASS     密码
+#     CHX2_COURSE   默认课程 ID
+#     CHX2_COOKIES  本机导出的登录态 base64（强烈建议，绕开异地登录风控）
+#   其余 CHX_LLM_* 复用主仓库那份配置。
+#   状态清单（submitted_works / no_retake_works / retry_pending / expired_works）
+#   用独立缓存前缀 chaoxing-alt-v1-，不会和第一账号混。
+# ============================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: 'all=一起刷 / video=只刷视频 / quiz=只做测验'
+        required: false
+        type: choice
+        default: 'all'
+        options: ['all', 'video', 'quiz']
+      course_list:
+        description: '课程 ID，逗号分隔（留空 = 用 secret CHX2_COURSE）'
+        required: false
+        type: string
+        default: ''
+      max_chapters:
+        description: '每门课最多跑几个未完成章节（0 或留空 = 全部）'
+        required: false
+        type: string
+        default: ''
+      solve_only:
+        description: '只做章节测验与作业（跳过视频/文档/阅读）'
+        required: false
+        type: choice
+        default: 'false'
+        options: ['false', 'true']
+      scan_jobs:
+        description: '只读巡检（只列任务点状态，不刷课不答题）'
+        required: false
+        type: choice
+        default: 'false'
+        options: ['false', 'true']
+      submit:
+        description: '答完是否提交（false = 只保存，你自己去提交）'
+        required: false
+        type: choice
+        default: 'true'
+        options: ['false', 'true']
+
+jobs:
+  chaoxing-alt:
+    name: 跑一轮（第二账号）
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    concurrency:
+      group: chaoxing-run-alt
+      cancel-in-progress: false
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUNBUFFERED: '1'
+      INPUT_RUN_MODE: ${{ inputs.run_mode }}
+      INPUT_COURSE_LIST: ${{ inputs.course_list }}
+      INPUT_MAX_CHAPTERS: ${{ inputs.max_chapters }}
+      INPUT_SOLVE_ONLY: ${{ inputs.solve_only }}
+      INPUT_SCAN_JOBS: ${{ inputs.scan_jobs }}
+      INPUT_SUBMIT: ${{ inputs.submit }}
+
+    steps:
+      - name: 1. 拉代码
+        uses: actions/checkout@v4
+
+      - name: 2. 装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: 3. 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: 4. 依赖自检
+        run: |
+          python -c "import loguru, requests, bs4, lxml, fontTools, pyaes, openai, httpx; print('deps ok')"
+
+      - name: 5. 清掉仓库里第一账号的作答名单（两个账号各记各的）
+        run: rm -f submitted_works.json no_retake_works.json retry_pending.json expired_works.json
+
+      - name: 6. 恢复第二账号自己的清单缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            retry_pending.json
+            expired_works.json
+            submitted_works.json
+            no_retake_works.json
+          key: chaoxing-alt-v1-${{ github.run_id }}
+          restore-keys: |
+            chaoxing-alt-v1-
+
+      - name: 7. 生成配置（第二账号）
+        env:
+          CHX_USER: ${{ secrets.CHX2_USER }}
+          CHX_PASS: ${{ secrets.CHX2_PASS }}
+          CHX_COURSE: ${{ secrets.CHX2_COURSE }}
+          CHX_LLM_KEY: ${{ secrets.CHX_LLM_KEY }}
+          CHX_LLM_ENDPOINT: ${{ secrets.CHX_LLM_ENDPOINT }}
+          CHX_LLM_MODEL: ${{ secrets.CHX_LLM_MODEL }}
+          CHX_COOKIES: ${{ secrets.CHX2_COOKIES }}
+          CHX_SPEED: '2'
+        run: python .github/workflows/make_config.py
+
+      - name: 8. 计算本次模式（all / video / quiz）
+        run: |
+          RUN_MODE="${INPUT_RUN_MODE:-all}"
+          case "${RUN_MODE}" in
+            all|video|quiz) ;;
+            *) RUN_MODE=all ;;
+          esac
+          echo "RUN_MODE=${RUN_MODE}" >> "$GITHUB_ENV"
+          echo "本次模式：${RUN_MODE}"
+
+      - name: 9. 写摘要 · 本次配置
+        env:
+          CHX2_COURSE: ${{ secrets.CHX2_COURSE }}
+          CHX_COOKIES: ${{ secrets.CHX2_COOKIES }}
+        run: |
+          COURSE="${INPUT_COURSE_LIST:-${CHX2_COURSE:-（未指定）}}"
+          {
+            echo "## 第二账号 · 本次配置"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 课程 | ${COURSE} |"
+            echo "| 模式 | ${RUN_MODE} |"
+            echo "| 只做测验 | ${INPUT_SOLVE_ONLY:-false} |"
+            echo "| 只读巡检 | ${INPUT_SCAN_JOBS:-false} |"
+            echo "| 答完提交 | ${INPUT_SUBMIT:-true} |"
+            echo "| 账号 | CHX2_*（第二账号） |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 10. 运行
+        run: |
+          set -o pipefail
+          case "${RUN_MODE}" in
+            video) MODE_FLAG="--video-only" ;;
+            quiz)  MODE_FLAG="--solve-only" ;;
+            *)
+              if [ "${INPUT_SOLVE_ONLY}" = "true" ]; then MODE_FLAG="--solve-only"; else MODE_FLAG=""; fi
+              ;;
+          esac
+          if [ "${INPUT_SCAN_JOBS}" = "true" ]; then
+            echo ">>> 模式：只读巡检"
+            python main.py -c config.ini --scan-jobs 2>&1 | tee scan.log
+          else
+            echo ">>> 模式：${RUN_MODE}（附加参数：${MODE_FLAG:-无}）"
+            python main.py -c config.ini ${MODE_FLAG} 2>&1 | tee run.log
+          fi
+
+      - name: 11. 上传日志（保留 7 天）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaoxing-run-account2
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            chaoxing.log
+            run.log
+            scan.log
+
+      - name: 12. 写摘要 · 答题统计摘录
+        if: always()
+        run: |
+          LOG=run.log
+          if [ "${INPUT_SCAN_JOBS}" = "true" ]; then LOG=scan.log; fi
+          {
+            echo "## 答题统计摘录"
+            echo ""
+            if [ -f "${LOG}" ]; then
+              EXCERPT="$(grep -E '答题统计|覆盖率|大模型解题统计' "${LOG}" | tail -n 20 || true)"
+              if [ -n "${EXCERPT}" ]; then
+                echo '```text'
+                printf '%s\n' "${EXCERPT}"
+                echo '```'
+              else
+                echo "日志里没有统计行。"
+              fi
+            else
+              echo "没有生成 ${LOG}。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
