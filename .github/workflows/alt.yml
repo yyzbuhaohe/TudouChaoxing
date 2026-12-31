@@ -14,8 +14,11 @@ name: 土豆刷学习通 · 云端刷课（第二账号）
 
 on:
   schedule:
+    # 一直刷，不停：每 6 小时一轮，跑不完下一轮接上（concurrency 排队，不会重叠）
     - cron: '0 17 * * *'   # 北京 01:00
     - cron: '0 23 * * *'   # 北京 07:00
+    - cron: '0 5 * * *'    # 北京 13:00
+    - cron: '0 11 * * *'   # 北京 19:00
   workflow_dispatch:
     inputs:
       run_mode:
